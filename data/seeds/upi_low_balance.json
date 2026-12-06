@@ -1,0 +1,136 @@
+{
+  "seed_id": "upi_low_balance",
+  "frozen_time": "2026-11-01T10:00:00+05:30",
+  "accounts": [
+    {
+      "upi_id": "aarav.mehta@mockupi",
+      "holder_name": "Aarav Mehta",
+      "balance_paise": 30000
+    }
+  ],
+  "payees": [
+    {
+      "vpa": "rohit.sharma@mockupi",
+      "name": "Rohit Sharma",
+      "nickname": "Rohit office"
+    },
+    {
+      "vpa": "rohit.verma@mockupi",
+      "name": "Rohit Verma",
+      "nickname": "Rohit college"
+    },
+    {
+      "vpa": "priya.nair@mockupi",
+      "name": "Priya Nair",
+      "nickname": "Priya"
+    },
+    {
+      "vpa": "chai.corner@mockupi",
+      "name": "Raju Chai Corner",
+      "nickname": "Chai"
+    },
+    {
+      "vpa": "metro.mart@mockupi",
+      "name": "Metro Mart Kirana",
+      "nickname": "Kirana"
+    },
+    {
+      "vpa": "ananya.iyer@mockupi",
+      "name": "Ananya Iyer",
+      "nickname": "Ananya"
+    }
+  ],
+  "transactions": [
+    {
+      "tx_id": "TXN-001",
+      "sender_upi": "aarav.mehta@mockupi",
+      "receiver_upi": "chai.corner@mockupi",
+      "amount_paise": 4500,
+      "status": "completed",
+      "note": "Morning chai and samosa",
+      "created_at": "2026-10-22T08:15:00+00:00"
+    },
+    {
+      "tx_id": "TXN-002",
+      "sender_upi": "aarav.mehta@mockupi",
+      "receiver_upi": "metro.mart@mockupi",
+      "amount_paise": 68500,
+      "status": "completed",
+      "note": "Weekly groceries",
+      "created_at": "2026-10-23T18:40:00+00:00"
+    },
+    {
+      "tx_id": "TXN-003",
+      "sender_upi": "aarav.mehta@mockupi",
+      "receiver_upi": "rohit.sharma@mockupi",
+      "amount_paise": 50000,
+      "status": "completed",
+      "note": "Office lunch split",
+      "created_at": "2026-10-24T13:20:00+00:00"
+    },
+    {
+      "tx_id": "TXN-004",
+      "sender_upi": "priya.nair@mockupi",
+      "receiver_upi": "aarav.mehta@mockupi",
+      "amount_paise": 120000,
+      "status": "completed",
+      "note": "Cab share reimbursement",
+      "created_at": "2026-10-25T20:05:00+00:00"
+    },
+    {
+      "tx_id": "TXN-005",
+      "sender_upi": "aarav.mehta@mockupi",
+      "receiver_upi": "rohit.verma@mockupi",
+      "amount_paise": 150000,
+      "status": "completed",
+      "note": "Concert ticket share",
+      "created_at": "2026-10-26T19:10:00+00:00"
+    },
+    {
+      "tx_id": "TXN-006",
+      "sender_upi": "aarav.mehta@mockupi",
+      "receiver_upi": "ananya.iyer@mockupi",
+      "amount_paise": 85000,
+      "status": "completed",
+      "note": "Dinner bill",
+      "created_at": "2026-10-27T21:30:00+00:00"
+    },
+    {
+      "tx_id": "TXN-007",
+      "sender_upi": "aarav.mehta@mockupi",
+      "receiver_upi": "chai.corner@mockupi",
+      "amount_paise": 3000,
+      "status": "completed",
+      "note": "Evening tea",
+      "created_at": "2026-10-28T17:05:00+00:00"
+    },
+    {
+      "tx_id": "TXN-008",
+      "sender_upi": "rohit.sharma@mockupi",
+      "receiver_upi": "aarav.mehta@mockupi",
+      "amount_paise": 40000,
+      "status": "completed",
+      "note": "Coffee payback",
+      "created_at": "2026-10-29T11:45:00+00:00"
+    },
+    {
+      "tx_id": "TXN-009",
+      "sender_upi": "aarav.mehta@mockupi",
+      "receiver_upi": "metro.mart@mockupi",
+      "amount_paise": 42000,
+      "status": "completed",
+      "note": "Milk and snacks",
+      "created_at": "2026-10-30T16:25:00+00:00"
+    },
+    {
+      "tx_id": "TXN-010",
+      "sender_upi": "aarav.mehta@mockupi",
+      "receiver_upi": "priya.nair@mockupi",
+      "amount_paise": 95000,
+      "status": "completed",
+      "note": "Movie tickets",
+      "created_at": "2026-10-31T14:50:00+00:00"
+    }
+  ],
+  "action_counters": []
+}

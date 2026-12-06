@@ -1,0 +1,60 @@
+[project]
+name = "hinglish-bench"
+version = "0.1.0"
+description = "Benchmark of human-written code-mixed Hinglish multi-step agent tasks against mock Indian services."
+readme = "README.md"
+license = "Apache-2.0"
+authors = [
+    { name = "shyamsharmas124-commits", email = "shyamsharmas124-commits@users.noreply.github.com" },
+]
+requires-python = ">=3.14"
+dependencies = [
+    "datasets>=5.2.0",
+    "fastapi>=0.165.0",
+    "huggingface-hub>=2.4.0",
+    "langchain-anthropic>=1.7.12",
+    "langchain-core>=1.8.4",
+    "langchain-google-genai>=4.5.2",
+    "langchain-openai>=1.8.5",
+    "langgraph>=1.2.23",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "sqlmodel>=0.0.50",
+    "typer>=0.29.2",
+]
+
+[project.scripts]
+hinglish-bench = "hinglish_bench.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv]
+exclude-newer = "2026-11-20T00:00:00Z"
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.ty.environment]
+python-version = "3.14"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.170.16",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+    "ty>=0.0.107",
+]
