@@ -13,7 +13,6 @@ from pydantic import BaseModel
 
 from hinglish_bench import __version__
 from hinglish_bench.harness.graph import SYSTEM_PROMPT_TEMPLATE
-from hinglish_bench.services.base import MockService
 from hinglish_bench.services.railway.db import RailwayService
 from hinglish_bench.services.upi.db import UpiService
 from hinglish_bench.tasks.schema import ServiceName, Task
@@ -39,15 +38,23 @@ def resolve_seed_path(service_name: ServiceName, seed_state_id: str, seeds_dir: 
     )
 
 
-def tools_for_services(service_names: Sequence[ServiceName]) -> list[BaseTool]:
+def tools_for_services(
+    service_names: Sequence[ServiceName],
+    *,
+    seed_state_id: str = "default",
+    seeds_dir: Path = DEFAULT_SEEDS_DIR,
+) -> list[BaseTool]:
     """Build LangChain tool definitions for `service_names` without touching SQLite on disk."""
-    factories: dict[ServiceName, type[MockService]] = {
-        "upi": UpiService,
-        "railway": RailwayService,
-    }
     tools: list[BaseTool] = []
     for service_name in service_names:
-        svc = factories[service_name](db_path=Path(f"unused_{service_name}.sqlite"))
+        if service_name == "upi":
+            svc = UpiService(db_path=Path("unused_upi.sqlite"))
+        else:
+            try:
+                seed_path: Path | None = resolve_seed_path(service_name, seed_state_id, seeds_dir)
+            except FileNotFoundError:
+                seed_path = None
+            svc = RailwayService(db_path=Path("unused_railway.sqlite"), seed_path=seed_path)
         tools.extend(svc.get_tools())
     return tools
 
@@ -83,7 +90,15 @@ def compute_run_fingerprint(
     package_version: str = __version__,
 ) -> str:
     """Return SHA-256 hex digest of task, prompt, tool schemas, seeds, temp, params, version."""
-    active_tools = list(tools) if tools is not None else tools_for_services(task.services)
+    active_tools = (
+        list(tools)
+        if tools is not None
+        else tools_for_services(
+            task.services,
+            seed_state_id=task.seed_state_id,
+            seeds_dir=seeds_dir,
+        )
+    )
     seed_contents = {
         service_name: resolve_seed_path(service_name, task.seed_state_id, seeds_dir).read_text(
             encoding="utf-8"

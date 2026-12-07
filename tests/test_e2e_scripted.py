@@ -271,12 +271,17 @@ def test_e2e_scripted_upi_and_railway_tasks_pass(
     assert len(rail_paths) == 1
 
     upi_traj = load_trajectory(upi_paths[0])[0]
+    assert upi_traj.messages[0]["type"] == "system"
+    assert upi_traj.messages[0]["content"] == sys_text
+    assert "Tomorrow is 2026-11-02." in upi_traj.messages[0]["content"]
     assert upi_traj.total_tokens == 550
     assert upi_traj.cost_known is False
     assert upi_traj.cost_usd is None
     assert upi_traj.temperature_applied is True
 
     rail_traj = load_trajectory(rail_paths[0])[0]
+    assert rail_traj.messages[0]["type"] == "system"
+    assert "Tomorrow is 2026-11-02." in rail_traj.messages[0]["content"]
     assert rail_traj.cost_known is True
     assert rail_traj.cost_usd is not None and rail_traj.cost_usd > 0
 
@@ -685,6 +690,8 @@ def test_circuit_breaker_aborts_remaining_runs_and_resets_on_success(
         assert rec.error_type == "circuit_breaker"
         assert rec.error_message == "aborted: circuit breaker"
         assert rec.terminated_reason == "circuit_breaker"
+        assert rec.messages[0]["type"] == "system"
+        assert "Tomorrow is 2026-11-02." in rec.messages[0]["content"]
 
     # Part 2: Configurable threshold=2 resets on a successful run: [err, ok, err, err, ok]
     class SequenceModel(ScriptedChatModel):

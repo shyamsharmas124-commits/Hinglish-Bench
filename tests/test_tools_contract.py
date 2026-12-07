@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, get_args
 
@@ -64,25 +65,40 @@ def test_upi_tool_names_and_schemas_match_contract(tmp_path: Path) -> None:
 
 
 def test_railway_tool_names_and_schemas_match_contract(tmp_path: Path) -> None:
-    """RailwayService exposes exact tool names, idempotency_key, and replay fields."""
+    """RailwayService exposes exact tools, seed-derived descriptions, and replay fields."""
     service = RailwayService(db_path=tmp_path / "railway.sqlite")
-    tools = {tool.name: tool for tool in service.get_tools()}
+    service.reset_from_seed(Path("data/seeds/railway_default.json"))
+    try:
+        tools = {tool.name: tool for tool in service.get_tools()}
 
-    assert tuple(tools.keys()) == RAILWAY_TOOL_NAMES
-    assert set(tools.keys()) == set(get_args(RailwayToolName))
+        assert tuple(tools.keys()) == RAILWAY_TOOL_NAMES
+        assert set(tools.keys()) == set(get_args(RailwayToolName))
 
-    for mutating_tool in ("book_ticket", "cancel_ticket"):
-        schema_cls = tools[mutating_tool].get_input_schema()
-        assert issubclass(schema_cls, BaseModel)
-        assert "idempotency_key" in schema_cls.model_fields
+        seed_data = json.loads(Path("data/seeds/railway_default.json").read_text(encoding="utf-8"))
+        for tool_name in ("search_trains", "get_fare", "check_availability", "book_ticket"):
+            desc = tools[tool_name].description
+            for station in seed_data["stations"]:
+                expected_label = (
+                    f"{station['station_code']} = {station['station_name']} ({station['city']})"
+                )
+                assert expected_label in desc
+            for travel_class in ("SL", "3A", "2A"):
+                assert travel_class in desc
 
-    assert "replayed" in BookTicketResult.model_fields
-    assert "replayed" in CancelTicketResult.model_fields
-    assert "DuplicateIdempotencyKey" not in _extract_error_types(RailwayToolError)
+        for mutating_tool in ("book_ticket", "cancel_ticket"):
+            schema_cls = tools[mutating_tool].get_input_schema()
+            assert issubclass(schema_cls, BaseModel)
+            assert "idempotency_key" in schema_cls.model_fields
+
+        assert "replayed" in BookTicketResult.model_fields
+        assert "replayed" in CancelTicketResult.model_fields
+        assert "DuplicateIdempotencyKey" not in _extract_error_types(RailwayToolError)
+    finally:
+        service.dispose()
 
 
 def test_shared_system_prompt_includes_frozen_date_and_weekday() -> None:
-    """The shared system prompt template injects frozen IST date, weekday, and IST zone."""
+    """The shared system prompt injects frozen today/tomorrow ISO dates, weekday, and IST."""
     clock = FrozenClock("2026-11-01T10:00:00+05:30")
     assert clock.now().tzinfo is not None
     assert str(clock.now().tzinfo) == "Asia/Kolkata"
@@ -90,5 +106,12 @@ def test_shared_system_prompt_includes_frozen_date_and_weekday() -> None:
     assert "2026-11-01" in prompt
     assert "Sunday" in prompt
     assert "IST" in prompt
+    assert "Tomorrow is 2026-11-02." in prompt
+    assert (
+        "If a request is ambiguous, or an action fails or cannot be completed as asked, "
+        "tell the user and ask how to proceed instead of guessing or substituting a different "
+        "action." in prompt
+    )
     assert "{today_date}" in SYSTEM_PROMPT_TEMPLATE
+    assert "{tomorrow_date}" in SYSTEM_PROMPT_TEMPLATE
     assert "{weekday}" in SYSTEM_PROMPT_TEMPLATE

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Sequence
+from datetime import timedelta
 from typing import Annotated, Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -29,20 +30,25 @@ from hinglish_bench.services.base import DEFAULT_FROZEN_TIME_ISO, FrozenClock
 SYSTEM_PROMPT_TEMPLATE = (
     "You are an assistant helping a user complete tasks using the provided mock UPI "
     "and railway tools.\n"
-    "Today's date is {today_date} ({weekday}, IST).\n"
+    "Today's date is {today_date} ({weekday}, IST). Tomorrow is {tomorrow_date}.\n"
     "Use only the available tools and verified tool outputs. "
     "Do not invent IDs, balances, fares, or booking confirmations. "
     "Pass ISO-8601 dates (YYYY-MM-DD) to railway tools and integer rupees to UPI transfer "
     "and request tools. "
-    "Avoid repeating state-changing actions unless retrying with the same idempotency_key."
+    "Avoid repeating state-changing actions unless retrying with the same idempotency_key. "
+    "If a request is ambiguous, or an action fails or cannot be completed as asked, "
+    "tell the user and ask how to proceed instead of guessing or substituting a different action."
 )
 
 
 def build_system_prompt(clock: FrozenClock) -> str:
-    """Render the single shared system prompt template using `clock`'s frozen date and weekday."""
+    """Render the shared system prompt with frozen today/tomorrow ISO dates, weekday, and IST."""
     now = clock.now()
+    today = now.date()
+    tomorrow = today + timedelta(days=1)
     return SYSTEM_PROMPT_TEMPLATE.format(
-        today_date=now.date().isoformat(),
+        today_date=today.isoformat(),
+        tomorrow_date=tomorrow.isoformat(),
         weekday=now.strftime("%A"),
     )
 
@@ -235,7 +241,7 @@ def build_agent_graph(
             err_status: RunStatus = (
                 "aborted" if err_type in ("quota_exhausted", "rate_limited") else "error"
             )
-            return {
+            error_payload: dict[str, Any] = {
                 "step_count": next_step,
                 "temperature_applied": temperature_applied,
                 "status": err_status,
@@ -247,14 +253,20 @@ def build_agent_graph(
                 "wait_seconds": total_wait,
                 "terminated_reason": err_type,
             }
+            if not has_system:
+                error_payload["messages"] = [SystemMessage(content=system_prompt)]
+            return error_payload
 
         has_tool_calls = isinstance(response, AIMessage) and bool(response.tool_calls)
         reason = None if has_tool_calls else "completed"
         if has_tool_calls and next_step >= effective_max_steps:
             reason = "max_steps_reached"
 
+        out_messages: list[BaseMessage] = (
+            [response] if has_system else [SystemMessage(content=system_prompt), response]
+        )
         return {
-            "messages": [response],
+            "messages": out_messages,
             "step_count": next_step,
             "temperature_applied": temperature_applied,
             "status": "ok",

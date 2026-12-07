@@ -9,13 +9,18 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel
 
 from hinglish_bench.config import BenchmarkConfig
 from hinglish_bench.harness.fingerprint import compute_run_fingerprint, resolve_seed_path
-from hinglish_bench.harness.graph import AgentState, RequestPacer, build_agent_graph
+from hinglish_bench.harness.graph import (
+    AgentState,
+    RequestPacer,
+    build_agent_graph,
+    build_system_prompt,
+)
 from hinglish_bench.harness.models import (
     cost_note_for_model,
     create_chat_model,
@@ -202,6 +207,9 @@ def run_benchmark(
                     services = _create_services(task, Path(tmp_dir), seeds_dir)
                     try:
                         seed_state = {name: svc.dump_state() for name, svc in services.items()}
+                        aborted_sys_prompt = build_system_prompt(
+                            next(iter(services.values())).clock
+                        )
                     finally:
                         for svc in services.values():
                             svc.dispose()
@@ -215,7 +223,10 @@ def run_benchmark(
                     status="aborted",
                     error_type="circuit_breaker",
                     error_message="aborted: circuit breaker",
-                    messages=[_serialize_message(HumanMessage(content=utterance))],
+                    messages=[
+                        _serialize_message(SystemMessage(content=aborted_sys_prompt)),
+                        _serialize_message(HumanMessage(content=utterance)),
+                    ],
                     cost_usd=aborted_cost,
                     cost_known=cost_known,
                     cost_note=cost_note,
@@ -244,6 +255,7 @@ def run_benchmark(
                     for svc in services.values():
                         tools.extend(svc.get_tools())
                     primary_clock = next(iter(services.values())).clock
+                    system_prompt = build_system_prompt(primary_clock)
                     graph = build_agent_graph(
                         model=model,
                         tools=tools,
@@ -261,7 +273,10 @@ def run_benchmark(
                     start = time.perf_counter()
                     final_graph_state = graph.invoke(
                         AgentState(
-                            messages=[HumanMessage(content=utterance)],
+                            messages=[
+                                SystemMessage(content=system_prompt),
+                                HumanMessage(content=utterance),
+                            ],
                             step_count=0,
                             max_steps=cfg.max_steps,
                             temperature_applied=initial_temp_applied,

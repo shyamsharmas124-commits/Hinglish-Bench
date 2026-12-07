@@ -46,23 +46,25 @@ def test_railway_read_tools_success_errors_and_no_db_writes(tmp_path: Path) -> N
         assert isinstance(found, SearchTrainsResult)
         assert {t.train_no for t in found.trains} == {"MK101", "MK103"}
 
-        assert isinstance(
-            tools["search_trains"].invoke(
-                {"source": "BAD", "destination": "MKBM", "date": "2026-11-01"}
-            ),
-            InvalidStationError,
+        bad_station = tools["search_trains"].invoke(
+            {"source": "BAD", "destination": "MKBM", "date": "2026-11-01"}
         )
-        assert isinstance(
-            tools["search_trains"].invoke(
-                {
-                    "source": "MKDL",
-                    "destination": "MKBM",
-                    "date": "2026-11-01",
-                    "travel_class": "1A",
-                }
-            ),
-            InvalidTravelClassError,
+        assert isinstance(bad_station, InvalidStationError)
+        assert "valid_values" in bad_station.details
+        assert "MKDL = Delhi Junction (Delhi)" in bad_station.details["valid_values"]
+        assert "MKJP = Jaipur Central (Jaipur)" in bad_station.details["valid_values"]
+        assert len(bad_station.details["valid_values"]) == 6
+
+        bad_class = tools["search_trains"].invoke(
+            {
+                "source": "MKDL",
+                "destination": "MKBM",
+                "date": "2026-11-01",
+                "travel_class": "1A",
+            }
         )
+        assert isinstance(bad_class, InvalidTravelClassError)
+        assert bad_class.details["valid_values"] == ["SL", "3A", "2A"]
         assert isinstance(
             tools["search_trains"].invoke(
                 {"source": "MKDL", "destination": "MKBM", "date": "01-11-2026"}
@@ -82,12 +84,11 @@ def test_railway_read_tools_success_errors_and_no_db_writes(tmp_path: Path) -> N
             ),
             UnknownTrainError,
         )
-        assert isinstance(
-            tools["get_fare"].invoke(
-                {"train_no": "MK101", "travel_class": "EC", "date": "2026-11-01"}
-            ),
-            InvalidTravelClassError,
+        bad_fare_class = tools["get_fare"].invoke(
+            {"train_no": "MK101", "travel_class": "EC", "date": "2026-11-01"}
         )
+        assert isinstance(bad_fare_class, InvalidTravelClassError)
+        assert bad_fare_class.details["valid_values"] == ["SL", "3A", "2A"]
         assert isinstance(
             tools["get_fare"].invoke(
                 {"train_no": "MK101", "travel_class": "3A", "date": "2026-12-30"}

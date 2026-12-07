@@ -309,6 +309,18 @@ def _parse_iso_date(value: str) -> str | None:
         return None
 
 
+def _format_station_label(code: str, name: str, city: str) -> str:
+    return f"{code} = {name} ({city})"
+
+
+def _ordered_classes(classes: set[str] | list[str]) -> list[str]:
+    preferred = ("SL", "3A", "2A")
+    found = set(classes)
+    ordered = [c for c in preferred if c in found]
+    ordered.extend(sorted(c for c in found if c not in preferred))
+    return ordered
+
+
 def _lookup_schedule(
     session: Session,
     train_no: str,
@@ -332,18 +344,26 @@ def _lookup_schedule(
             details={"train_no": train_no},
         )
 
+    train_classes = _ordered_classes({row.travel_class for row in train_rows})
     class_norm = travel_class.strip().upper()
     if class_norm not in VALID_TRAVEL_CLASSES:
         return None, InvalidTravelClassError(
             message=f"Invalid travel class '{travel_class}'. Expected one of SL, 3A, 2A.",
-            details={"travel_class": travel_class},
+            details={
+                "travel_class": travel_class,
+                "valid_values": train_classes or list(("SL", "3A", "2A")),
+            },
         )
 
     class_rows = [row for row in train_rows if row.travel_class == class_norm]
     if not class_rows:
         return None, InvalidTravelClassError(
             message=f"Travel class '{class_norm}' is not offered on train '{train_norm}'.",
-            details={"train_no": train_norm, "travel_class": class_norm},
+            details={
+                "train_no": train_norm,
+                "travel_class": class_norm,
+                "valid_values": train_classes,
+            },
         )
 
     schedule = session.get(TrainSchedule, (train_norm, class_norm, parsed_date))
@@ -362,8 +382,19 @@ def _lookup_schedule(
 
 def build_railway_tools(service: RailwayService) -> list[BaseTool]:
     """Construct LangChain tools bound to a `RailwayService` instance."""
+    stations_meta, classes_meta = service.seed_metadata()
+    station_labels = [_format_station_label(c, n, city) for c, n, city in stations_meta]
+    stations_hint = ", ".join(station_labels) if station_labels else "none"
+    classes_hint = ", ".join(classes_meta)
+    meta_suffix = f" Valid stations: {stations_hint}. Valid travel_class: {classes_hint}."
 
-    @tool(args_schema=SearchTrainsArgs)
+    @tool(
+        args_schema=SearchTrainsArgs,
+        description=(
+            "Search fictional trains between `source` and `destination` on ISO `date`."
+            + meta_suffix
+        ),
+    )
     def search_trains(
         source: str,
         destination: str,
@@ -384,21 +415,29 @@ def build_railway_tools(service: RailwayService) -> list[BaseTool]:
         if travel_class is not None:
             class_norm = travel_class.strip().upper()
             if class_norm not in VALID_TRAVEL_CLASSES:
+                with Session(service.engine) as session:
+                    all_classes = {row.travel_class for row in session.exec(select(TrainSchedule))}
+                valid_classes = _ordered_classes(all_classes) or ["SL", "3A", "2A"]
                 return InvalidTravelClassError(
                     message=f"Invalid travel class '{travel_class}'. Expected one of SL, 3A, 2A.",
-                    details={"travel_class": travel_class},
+                    details={"travel_class": travel_class, "valid_values": valid_classes},
                 )
 
         with Session(service.engine) as session:
+            station_rows = session.exec(select(RailwayStation)).all()
+            valid_station_values = [
+                _format_station_label(s.station_code, s.station_name, s.city)
+                for s in sorted(station_rows, key=lambda r: r.station_code)
+            ]
             if session.get(RailwayStation, src_norm) is None:
                 return InvalidStationError(
                     message=f"Unknown origin station code: '{source}'.",
-                    details={"station": source},
+                    details={"station": source, "valid_values": valid_station_values},
                 )
             if session.get(RailwayStation, dst_norm) is None:
                 return InvalidStationError(
                     message=f"Unknown destination station code: '{destination}'.",
-                    details={"station": destination},
+                    details={"station": destination, "valid_values": valid_station_values},
                 )
 
             query = select(TrainSchedule).where(
@@ -429,7 +468,13 @@ def build_railway_tools(service: RailwayService) -> list[BaseTool]:
         ]
         return SearchTrainsResult(trains=trains)
 
-    @tool(args_schema=GetFareArgs)
+    @tool(
+        args_schema=GetFareArgs,
+        description=(
+            "Return the fare in integer paise for `train_no`, `travel_class`, and ISO `date`."
+            + meta_suffix
+        ),
+    )
     def get_fare(
         train_no: str,
         travel_class: str,
@@ -448,7 +493,13 @@ def build_railway_tools(service: RailwayService) -> list[BaseTool]:
                 fare_paise=schedule.fare_paise,
             )
 
-    @tool(args_schema=CheckAvailabilityArgs)
+    @tool(
+        args_schema=CheckAvailabilityArgs,
+        description=(
+            "Check remaining seat availability for `train_no`, `travel_class`, and ISO `date`."
+            + meta_suffix
+        ),
+    )
     def check_availability(
         train_no: str,
         travel_class: str,
@@ -469,7 +520,13 @@ def build_railway_tools(service: RailwayService) -> list[BaseTool]:
                 status=schedule.availability_status,
             )
 
-    @tool(args_schema=BookTicketArgs)
+    @tool(
+        args_schema=BookTicketArgs,
+        description=(
+            "Book seats for `passenger_ids` on `train_no` for ISO `date` (state-changing)."
+            + meta_suffix
+        ),
+    )
     def book_ticket(
         train_no: str,
         travel_class: str,
