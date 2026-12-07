@@ -545,8 +545,8 @@ def test_e2e_provider_error_excluded_from_pass_at_1_and_listed_separately(tmp_pa
     assert score_res.exit_code == 0, score_res.output
     assert "Errored runs (excluded from pass@1):" in score_res.output
     assert "[ERROR]" in score_res.output
-    assert "claude-haiku-5-5 [hinglish]: 1.000 (1/2 ok)" in score_res.output
-    assert "claude-sonnet-5-5 [english]: 1.000 (1/1 ok)" in score_res.output
+    assert "claude-haiku-5-5 [hinglish]: 1.000 ok=1 error=1 aborted=0 total=2" in score_res.output
+    assert "claude-sonnet-5-5 [english]: 1.000 ok=1 error=0 aborted=0 total=1" in score_res.output
     assert "claude-haiku-5-5 [english]:" not in score_res.output
     assert (
         "Warning: claude-haiku-5-5 [hinglish] error rate 50.0% (1/2) exceeds 10%."
@@ -636,7 +636,7 @@ def test_circuit_breaker_aborts_remaining_runs_and_resets_on_success(
             **kwargs: Any,
         ) -> ChatResult:
             self.calls += 1
-            raise TimeoutError("429 RESOURCE_EXHAUSTED")
+            raise TimeoutError("503 Service Unavailable")
 
     fail_model = CountingFailModel()
     monkeypatch.setenv("HINGLISH_BENCH_MAX_RETRIES", "0")
@@ -669,7 +669,7 @@ def test_circuit_breaker_aborts_remaining_runs_and_resets_on_success(
             0
         ]
         assert rec.status == "error"
-        assert rec.error_message is not None and "429 RESOURCE_EXHAUSTED" in rec.error_message
+        assert rec.error_message is not None and "503 Service Unavailable" in rec.error_message
 
     for idx in (3, 4):
         rec = load_trajectory(out_cli / f"gemini-3.8-flash__e2e-cb-001__hinglish__run{idx}.jsonl")[
@@ -854,7 +854,8 @@ def test_quota_exhausted_429_no_retry_immediate_breaker_and_excluded_from_error_
     cli_runner = CliRunner()
     res = cli_runner.invoke(app, ["score", str(out_dir), "--task-file", str(task_file)])
     assert res.exit_code == 0, res.output
-    assert "1.000 (1/1 ok)" in res.output
+    assert "1.000 ok=1 error=0 aborted=3 total=4" in res.output
+    assert "exceeds 5%; pass@1 is over a partial set." in res.output
     assert "exceeds 10%" not in res.output
     assert "error_type=quota_exhausted" in res.output
     assert "Aborted runs (excluded from pass@1 and error rate):" in res.output
@@ -1151,3 +1152,256 @@ def test_run_fingerprint_invalidation_and_score_warning(
     score_refreshed = cli_runner.invoke(app, ["score", str(out_dir), "--task-file", str(task_file)])
     assert score_refreshed.exit_code == 0, score_refreshed.output
     assert "run_fingerprint differs" not in score_refreshed.output
+
+
+def test_rate_limit_429_backoff_cap_retry_after_and_aborted_circuit_breaker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """429 without long retry-after backs off (5/5s/60s, Retry-After<=60s), aborts, trips CB."""
+    default_cfg = BenchmarkConfig()
+    assert default_cfg.rate_limit_max_retries == 5
+    assert default_cfg.rate_limit_base_wait_seconds == 5.0
+    assert default_cfg.rate_limit_max_wait_seconds == 60.0
+
+    monkeypatch.setenv("HINGLISH_BENCH_RATE_LIMIT_MAX_RETRIES", "4")
+    monkeypatch.setenv("HINGLISH_BENCH_RATE_LIMIT_BASE_WAIT_SECONDS", "2.5")
+    monkeypatch.setenv("HINGLISH_BENCH_RATE_LIMIT_MAX_WAIT_SECONDS", "30.0")
+    env_cfg = BenchmarkConfig.from_env(env_file=tmp_path / "missing.env")
+    assert env_cfg.rate_limit_max_retries == 4
+    assert env_cfg.rate_limit_base_wait_seconds == 2.5
+    assert env_cfg.rate_limit_max_wait_seconds == 30.0
+
+    class FakeResponse:
+        def __init__(self, headers: dict[str, str]) -> None:
+            self.headers = headers
+
+    class RateLimitError(Exception):
+        def __init__(self, msg: str, headers: dict[str, str] | None = None) -> None:
+            super().__init__(msg)
+            self.status_code = 429
+            if headers is not None:
+                self.response = FakeResponse(headers)
+
+    class RateLimitScriptedModel(ScriptedChatModel):
+        fail_times: int = 0
+        headers: dict[str, str] | None = None
+        calls: int = 0
+
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.calls += 1
+            if self.calls <= self.fail_times:
+                raise RateLimitError("Error code: 429 - Provider returned error", self.headers)
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    service = UpiService(db_path=tmp_path / "upi.sqlite")
+    try:
+        service.reset_from_seed(Path("data/seeds/upi_default.json"))
+
+        # 1. Exhaust 5 retries: backoff sequence 5, 10, 20, 40, 60 (capped at 60s), status=aborted.
+        slept_exhaust: list[float] = []
+        exhaust_model = RateLimitScriptedModel(fail_times=99)
+        graph_exhaust = build_agent_graph(
+            model=exhaust_model,
+            tools=service.get_tools(),
+            clock=service.clock,
+            max_steps=5,
+            sleep_fn=slept_exhaust.append,
+        )
+        res_exhaust = graph_exhaust.invoke(
+            AgentState(messages=[HumanMessage(content="Mera balance batao.")], max_steps=5)
+        )
+        assert exhaust_model.calls == 6
+        assert slept_exhaust == [5.0, 10.0, 20.0, 40.0, 60.0]
+        assert res_exhaust["status"] == "aborted"
+        assert res_exhaust["error_type"] == "rate_limited"
+        assert res_exhaust["terminated_reason"] == "rate_limited"
+        assert res_exhaust["retry_count"] == 5
+        assert res_exhaust["wait_seconds"] == 135.0
+
+        # 2. Honor Retry-After <= 60s header and succeed on retry.
+        slept_header: list[float] = []
+        header_model = RateLimitScriptedModel(
+            fail_times=1,
+            headers={"Retry-After": "12"},
+            responses=[AIMessage(content="Balance is 12000 rupees.")],
+        )
+        graph_header = build_agent_graph(
+            model=header_model,
+            tools=service.get_tools(),
+            clock=service.clock,
+            max_steps=5,
+            sleep_fn=slept_header.append,
+        )
+        res_header = graph_header.invoke(
+            AgentState(messages=[HumanMessage(content="Mera balance batao.")], max_steps=5)
+        )
+        assert header_model.calls == 2
+        assert slept_header == [12.0]
+        assert res_header["status"] == "ok"
+        assert res_header["retry_count"] == 1
+        assert res_header["wait_seconds"] == 12.0
+    finally:
+        service.dispose()
+
+    # 3. E2E runner: exhausted 429 gets status=aborted, counts toward CB, listed under aborted.
+    task = Task.model_validate(
+        {
+            "id": "e2e-rl-001",
+            "category": "upi_balance",
+            "difficulty": "easy",
+            "services": ["upi"],
+            "utterance_hinglish_roman": "Mera balance check karo abhi.",
+            "utterance_english": "Check my balance right now.",
+            "seed_state_id": "upi_default",
+            "expected_final_state": {},
+            "expect_no_state_change": True,
+            "annotator_id": "ann-01",
+            "reviewer_id": "rev-01",
+        }
+    )
+    task_file = tmp_path / "rl_tasks.jsonl"
+    _write_tasks(task_file, [task])
+    out_dir = tmp_path / "rl_runs"
+
+    class OkThen429Model(ScriptedChatModel):
+        calls: int = 0
+
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.calls += 1
+            if self.calls == 1:
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            raise RateLimitError("Error code: 429 - Provider returned error")
+
+    seq_model = OkThen429Model(responses=[AIMessage(content="Balance is 12000.")])
+    notices: list[str] = []
+    paths = run_benchmark(
+        task_file=task_file,
+        model_name="openrouter/google/gemma-4-31b-it:free",
+        runs=5,
+        lang="hinglish",
+        output_dir=out_dir,
+        config=BenchmarkConfig(
+            rate_limit_max_retries=1,
+            rate_limit_base_wait_seconds=0.0,
+            circuit_breaker_threshold=2,
+        ),
+        model_factory=lambda *_: seq_model,
+        status_callback=notices.append,
+    )
+    assert len(paths) == 5
+    # Run 0 ok (1 call); Run 1 fails 1+1=2 calls; Run 2 fails 1+1=2 calls -> CB trips!
+    assert seq_model.calls == 5
+    assert len(notices) == 1
+    assert "2 consecutive provider errors" in notices[0]
+
+    assert load_trajectory(paths[0])[0].status == "ok"
+    for idx in (1, 2):
+        rec_rl = load_trajectory(paths[idx])[0]
+        assert rec_rl.status == "aborted"
+        assert rec_rl.error_type == "rate_limited"
+        assert rec_rl.retry_count == 1
+    for idx in (3, 4):
+        rec_cb = load_trajectory(paths[idx])[0]
+        assert rec_cb.status == "aborted"
+        assert rec_cb.error_type == "circuit_breaker"
+
+    report = score_trajectory_dir(out_dir, task_file)
+    assert len(report.runs) == 1
+    assert len(report.error_runs) == 0
+    assert len(report.aborted_runs) == 4
+
+    cli_runner = CliRunner()
+    score_res = cli_runner.invoke(app, ["score", str(out_dir), "--task-file", str(task_file)])
+    assert score_res.exit_code == 0, score_res.output
+    assert "Aborted runs (excluded from pass@1 and error rate):" in score_res.output
+    assert "error_type=rate_limited" in score_res.output
+    assert "error_type=circuit_breaker" in score_res.output
+    assert "Errored runs" not in score_res.output
+
+
+def test_score_prints_status_counts_and_partial_set_aborted_warning(tmp_path: Path) -> None:
+    """`score` prints ok/error/aborted/total beside pass@1 and warns when aborted/total > 5%."""
+    task = Task.model_validate(
+        {
+            "id": "e2e-partial-001",
+            "category": "upi_balance",
+            "difficulty": "easy",
+            "services": ["upi"],
+            "utterance_hinglish_roman": "Mera balance check karo abhi.",
+            "utterance_english": "Check my balance right now.",
+            "seed_state_id": "upi_default",
+            "expected_final_state": {},
+            "expect_no_state_change": True,
+            "annotator_id": "ann-01",
+            "reviewer_id": "rev-01",
+        }
+    )
+    task_file = tmp_path / "partial_tasks.jsonl"
+    _write_tasks(task_file, [task])
+    out_dir = tmp_path / "partial_runs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fp = compute_run_fingerprint(task, temperature=BenchmarkConfig().temperature)
+
+    def _write_batch(lang: str, n_ok: int, n_err: int, n_aborted: int) -> None:
+        statuses: list[tuple[RunStatus, str | None]] = (
+            [("ok", None)] * n_ok
+            + [("error", "provider_error")] * n_err
+            + [("aborted", "rate_limited")] * n_aborted
+        )
+        for idx, (status, err_type) in enumerate(statuses):
+            stem = f"claude-haiku-5-5__e2e-partial-001__{lang}__run{idx}"
+            write_trajectory(
+                TrajectoryRecord(
+                    model_id="claude-haiku-5-5",
+                    task_id="e2e-partial-001",
+                    lang="hinglish" if lang == "hinglish" else "english",
+                    run_index=idx,
+                    run_fingerprint=fp,
+                    status=status,
+                    error_type=err_type,
+                    error_message=err_type,
+                    messages=[{"type": "ai", "content": "Balance checked."}],
+                ),
+                out_dir / f"{stem}.jsonl",
+                overwrite=True,
+            )
+            write_state_dump(
+                StateDumpRecord(
+                    model_id="claude-haiku-5-5",
+                    task_id="e2e-partial-001",
+                    lang="hinglish" if lang == "hinglish" else "english",
+                    run_index=idx,
+                    seed_state={"upi": {}},
+                    final_state={"upi": {}},
+                ),
+                out_dir / f"{stem}.state.json",
+            )
+
+    # hinglish: 1/20 aborted = 5.0% (NOT > 5% -> no partial-set warning)
+    _write_batch("hinglish", n_ok=18, n_err=1, n_aborted=1)
+    # english: 2/20 aborted = 10.0% (> 5% -> prints partial-set warning)
+    _write_batch("english", n_ok=17, n_err=1, n_aborted=2)
+
+    cli_runner = CliRunner()
+    res = cli_runner.invoke(app, ["score", str(out_dir), "--task-file", str(task_file)])
+    assert res.exit_code == 0, res.output
+    assert "claude-haiku-5-5 [hinglish]: 1.000 ok=18 error=1 aborted=1 total=20" in res.output
+    assert "claude-haiku-5-5 [english]: 1.000 ok=17 error=1 aborted=2 total=20" in res.output
+    assert "claude-haiku-5-5 [hinglish] aborted rate" not in res.output
+    assert (
+        "Warning: claude-haiku-5-5 [english] aborted rate 10.0% (2/20) "
+        "exceeds 5%; pass@1 is over a partial set." in res.output
+    )

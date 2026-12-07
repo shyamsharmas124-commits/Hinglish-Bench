@@ -152,8 +152,15 @@ def score(
     if not report.pass_at_1_by_model_lang:
         typer.echo("  (no non-error runs)")
     for label, value in report.pass_at_1_by_model_lang.items():
-        n_ok, n_total = report.model_lang_counts.get(label, (0, 0))
-        typer.echo(f"  {label}: {value:.3f} ({n_ok}/{n_total} ok)")
+        counts = report.model_lang_status_counts.get(label)
+        if counts is not None:
+            counts_text = (
+                f"ok={counts.ok} error={counts.error} aborted={counts.aborted} total={counts.total}"
+            )
+        else:
+            n_ok, n_non_aborted = report.model_lang_counts.get(label, (0, 0))
+            counts_text = f"ok={n_ok} error={n_non_aborted - n_ok} aborted=0 total={n_non_aborted}"
+        typer.echo(f"  {label}: {value:.3f} {counts_text}")
 
     for label, (n_ok, n_total) in report.model_lang_counts.items():
         n_err = n_total - n_ok
@@ -161,6 +168,16 @@ def score(
             typer.echo(
                 f"Warning: {label} error rate {n_err / n_total:.1%} ({n_err}/{n_total}) "
                 "exceeds 10%.",
+                err=True,
+            )
+
+    for label, counts in report.model_lang_status_counts.items():
+        if counts.total > 0 and (counts.aborted / counts.total) > 0.05:
+            aborted_rate = counts.aborted / counts.total
+            typer.echo(
+                f"Warning: {label} aborted rate {aborted_rate:.1%} "
+                f"({counts.aborted}/{counts.total}) exceeds 5%; "
+                "pass@1 is over a partial set.",
                 err=True,
             )
 

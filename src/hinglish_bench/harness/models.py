@@ -57,11 +57,10 @@ def extract_retry_after_seconds(exc: BaseException) -> float | None:
         return float(attr_val)
 
     response = getattr(exc, "response", None)
-    headers = getattr(response, "headers", None)
-    if headers is not None and hasattr(headers, "get"):
-        for header_name in ("retry-after", "Retry-After"):
-            raw = headers.get(header_name)
-            if raw is not None:
+    headers = getattr(response, "headers", None) or getattr(exc, "headers", None)
+    if headers is not None and hasattr(headers, "items"):
+        for header_name, raw in headers.items():
+            if str(header_name).lower() == "retry-after":
                 try:
                     return float(raw)
                 except TypeError, ValueError:
@@ -103,19 +102,28 @@ def _scale_duration(value: float, unit: str | None) -> float:
     return value
 
 
+def is_rate_limit_error(exc: BaseException) -> bool:
+    """Return True when `exc` is a 429 / rate-limit / quota provider error."""
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status_code == 429:
+        return True
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        marker in msg
+        for marker in (
+            "429",
+            "resource_exhausted",
+            "quota",
+            "rate limit",
+            "ratelimit",
+            "too many requests",
+        )
+    )
+
+
 def is_quota_exhausted(exc: BaseException) -> bool:
     """Return True when a 429/RESOURCE_EXHAUSTED error carries retry-after > 60s."""
-    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-    msg = f"{type(exc).__name__}: {exc}".lower()
-    is_rate_or_quota = (
-        status_code == 429
-        or "429" in msg
-        or "resource_exhausted" in msg
-        or "quota" in msg
-        or "rate limit" in msg
-        or "ratelimit" in msg
-    )
-    if not is_rate_or_quota:
+    if not is_rate_limit_error(exc):
         return False
     retry_after = extract_retry_after_seconds(exc)
     return retry_after is not None and retry_after > 60.0

@@ -66,6 +66,15 @@ class ScoredRun(BaseModel):
     trajectory_path: str
 
 
+class ModelLangCounts(BaseModel):
+    """Per `(model_id, lang)` status counts across all scored, errored, and aborted runs."""
+
+    ok: int = 0
+    error: int = 0
+    aborted: int = 0
+    total: int = 0
+
+
 class ScoreReport(BaseModel):
     """Per-run results, errored/aborted runs, and aggregate pass@1 grouped by `(model_id, lang)`."""
 
@@ -74,6 +83,7 @@ class ScoreReport(BaseModel):
     aborted_runs: list[ScoredRun] = Field(default_factory=list)
     pass_at_1_by_model_lang: dict[str, float]
     model_lang_counts: dict[str, tuple[int, int]] = Field(default_factory=dict)
+    model_lang_status_counts: dict[str, ModelLangCounts] = Field(default_factory=dict)
     fingerprint_warnings: list[str] = Field(default_factory=list)
 
 
@@ -218,7 +228,10 @@ def score_trajectory_dir(
                         f"(stored={stored_short}, current={current_fp[:12]})"
                     )
 
-            if record.status == "aborted" or record.error_type == "quota_exhausted":
+            if record.status == "aborted" or record.error_type in (
+                "quota_exhausted",
+                "rate_limited",
+            ):
                 aborted_runs.append(
                     ScoredRun(
                         model_id=record.model_id,
@@ -331,11 +344,28 @@ def score_trajectory_dir(
         label = f"{err_item.model_id} [{err_item.lang}]"
         err_counts[label] = err_counts.get(label, 0) + 1
 
+    aborted_counts: dict[str, int] = {}
+    for aborted_item in aborted_runs:
+        label = f"{aborted_item.model_id} [{aborted_item.lang}]"
+        aborted_counts[label] = aborted_counts.get(label, 0) + 1
+
     model_lang_counts: dict[str, tuple[int, int]] = {}
     for label in sorted(ok_counts.keys() | err_counts.keys()):
         n_ok = ok_counts.get(label, 0)
         n_err = err_counts.get(label, 0)
         model_lang_counts[label] = (n_ok, n_ok + n_err)
+
+    model_lang_status_counts: dict[str, ModelLangCounts] = {}
+    for label in sorted(ok_counts.keys() | err_counts.keys() | aborted_counts.keys()):
+        n_ok = ok_counts.get(label, 0)
+        n_err = err_counts.get(label, 0)
+        n_aborted = aborted_counts.get(label, 0)
+        model_lang_status_counts[label] = ModelLangCounts(
+            ok=n_ok,
+            error=n_err,
+            aborted=n_aborted,
+            total=n_ok + n_err + n_aborted,
+        )
 
     return ScoreReport(
         runs=scored_runs,
@@ -343,6 +373,7 @@ def score_trajectory_dir(
         aborted_runs=aborted_runs,
         pass_at_1_by_model_lang=pass_by_label,
         model_lang_counts=model_lang_counts,
+        model_lang_status_counts=model_lang_status_counts,
         fingerprint_warnings=fingerprint_warnings,
     )
 

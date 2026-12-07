@@ -24,6 +24,9 @@ class BenchmarkConfig(BaseModel):
     )
     max_retries: int = Field(default=2, ge=0)
     retry_base_wait_seconds: float = Field(default=1.0, ge=0.0)
+    rate_limit_max_retries: int = Field(default=5, ge=0)
+    rate_limit_base_wait_seconds: float = Field(default=5.0, ge=0.0)
+    rate_limit_max_wait_seconds: float = Field(default=60.0, ge=0.0)
     circuit_breaker_threshold: int = Field(default=3, ge=1)
     anthropic_api_key: str | None = None
     openai_api_key: str | None = None
@@ -50,6 +53,9 @@ class BenchmarkConfig(BaseModel):
         max_steps_raw = os.getenv("HINGLISH_BENCH_MAX_STEPS", "15")
         timeout_raw = os.getenv("HINGLISH_BENCH_REQUEST_TIMEOUT_SECONDS", "60.0")
         max_retries_raw = os.getenv("HINGLISH_BENCH_MAX_RETRIES", "2")
+        rate_limit_retries_raw = os.getenv("HINGLISH_BENCH_RATE_LIMIT_MAX_RETRIES", "5")
+        rate_limit_base_raw = os.getenv("HINGLISH_BENCH_RATE_LIMIT_BASE_WAIT_SECONDS", "5.0")
+        rate_limit_cap_raw = os.getenv("HINGLISH_BENCH_RATE_LIMIT_MAX_WAIT_SECONDS", "60.0")
         circuit_raw = os.getenv("HINGLISH_BENCH_CIRCUIT_BREAKER_THRESHOLD", "3")
         model_timeouts_raw = os.getenv("HINGLISH_BENCH_MODEL_TIMEOUTS", "")
         model_timeouts = dict(DEFAULT_MODEL_TIMEOUTS)
@@ -63,6 +69,9 @@ class BenchmarkConfig(BaseModel):
             request_timeout_seconds=float(timeout_raw),
             model_timeouts=model_timeouts,
             max_retries=int(max_retries_raw),
+            rate_limit_max_retries=int(rate_limit_retries_raw),
+            rate_limit_base_wait_seconds=float(rate_limit_base_raw),
+            rate_limit_max_wait_seconds=float(rate_limit_cap_raw),
             circuit_breaker_threshold=int(circuit_raw),
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY") or None,
             openai_api_key=os.getenv("OPENAI_API_KEY") or None,

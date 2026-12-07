@@ -239,6 +239,9 @@ def run_benchmark(
                         max_steps=cfg.max_steps,
                         max_retries=cfg.max_retries,
                         retry_base_wait_seconds=cfg.retry_base_wait_seconds,
+                        rate_limit_max_retries=cfg.rate_limit_max_retries,
+                        rate_limit_base_wait_seconds=cfg.rate_limit_base_wait_seconds,
+                        rate_limit_max_wait_seconds=cfg.rate_limit_max_wait_seconds,
                     )
 
                     start = time.perf_counter()
@@ -318,7 +321,7 @@ def run_benchmark(
                     f"Circuit breaker tripped immediately for model={model_name} "
                     "due to quota_exhausted; aborting remaining runs."
                 )
-            elif run_status == "error":
+            elif run_status == "error" or err_type == "rate_limited":
                 consecutive_errors += 1
                 if consecutive_errors >= cfg.circuit_breaker_threshold and not circuit_broken:
                     circuit_broken = True

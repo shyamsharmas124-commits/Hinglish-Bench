@@ -15,8 +15,10 @@ from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, Field
 
 from hinglish_bench.harness.models import (
+    extract_retry_after_seconds,
     is_provider_error,
     is_quota_exhausted,
+    is_rate_limit_error,
     is_retryable_provider_error,
     is_temperature_rejection,
     strip_temperature,
@@ -69,6 +71,9 @@ def build_agent_graph(
     max_steps: int = 15,
     max_retries: int = 2,
     retry_base_wait_seconds: float = 1.0,
+    rate_limit_max_retries: int = 5,
+    rate_limit_base_wait_seconds: float = 5.0,
+    rate_limit_max_wait_seconds: float = 60.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> CompiledStateGraph[AgentState, Any, AgentState, AgentState]:
     """Build an explicit agent-tool loop graph with step limits and explicit retries."""
@@ -95,6 +100,7 @@ def build_agent_graph(
         call_retries = 0
         call_wait = 0.0
         transient_attempt = 0
+        rate_limit_attempt = 0
         pure_model_seconds = 0.0
         response: BaseMessage | None = None
         last_error: BaseException | None = None
@@ -115,6 +121,29 @@ def build_agent_graph(
                     temperature_applied = False
                     call_retries += 1
                     continue
+
+                if is_quota_exhausted(exc):
+                    last_error = exc
+                    break
+
+                if is_rate_limit_error(exc):
+                    if rate_limit_attempt < rate_limit_max_retries:
+                        retry_after = extract_retry_after_seconds(exc)
+                        if retry_after is not None and retry_after <= 60.0:
+                            backoff = min(max(0.0, retry_after), rate_limit_max_wait_seconds)
+                        else:
+                            backoff = min(
+                                rate_limit_base_wait_seconds * (2**rate_limit_attempt),
+                                rate_limit_max_wait_seconds,
+                            )
+                        rate_limit_attempt += 1
+                        call_retries += 1
+                        if backoff > 0:
+                            sleep_fn(backoff)
+                            call_wait += backoff
+                        continue
+                    last_error = exc
+                    break
 
                 if is_retryable_provider_error(exc) and transient_attempt < max_retries:
                     backoff = retry_base_wait_seconds * (2**transient_attempt)
@@ -147,12 +176,15 @@ def build_agent_graph(
                 if last_error is not None
                 else "Unknown provider error"
             )
-            err_type = (
-                "quota_exhausted"
-                if last_error is not None and is_quota_exhausted(last_error)
-                else "provider_error"
+            if last_error is not None and is_quota_exhausted(last_error):
+                err_type = "quota_exhausted"
+            elif last_error is not None and is_rate_limit_error(last_error):
+                err_type = "rate_limited"
+            else:
+                err_type = "provider_error"
+            err_status: RunStatus = (
+                "aborted" if err_type in ("quota_exhausted", "rate_limited") else "error"
             )
-            err_status: RunStatus = "aborted" if err_type == "quota_exhausted" else "error"
             return {
                 "step_count": next_step,
                 "temperature_applied": temperature_applied,
