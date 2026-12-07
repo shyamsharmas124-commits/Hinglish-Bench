@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from typing import Annotated, Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -13,7 +14,14 @@ from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, Field
 
-from hinglish_bench.harness.models import is_temperature_rejection, strip_temperature
+from hinglish_bench.harness.models import (
+    is_provider_error,
+    is_quota_exhausted,
+    is_retryable_provider_error,
+    is_temperature_rejection,
+    strip_temperature,
+)
+from hinglish_bench.harness.trajectory import ModelCallTiming, RunStatus
 from hinglish_bench.services.base import DEFAULT_FROZEN_TIME_ISO, FrozenClock
 
 SYSTEM_PROMPT_TEMPLATE = (
@@ -38,12 +46,19 @@ def build_system_prompt(clock: FrozenClock) -> str:
 
 
 class AgentState(BaseModel):
-    """Graph state tracking conversation messages, step count, and termination."""
+    """Graph state tracking messages, step count, timing/retries, and termination."""
 
     messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
     step_count: int = 0
     max_steps: int = 15
     temperature_applied: bool = True
+    status: RunStatus = "ok"
+    error_type: str | None = None
+    error_message: str | None = None
+    model_calls: list[ModelCallTiming] = Field(default_factory=list)
+    model_seconds: float = 0.0
+    retry_count: int = 0
+    wait_seconds: float = 0.0
     terminated_reason: str | None = None
 
 
@@ -52,8 +67,11 @@ def build_agent_graph(
     tools: Sequence[BaseTool],
     clock: FrozenClock | None = None,
     max_steps: int = 15,
+    max_retries: int = 2,
+    retry_base_wait_seconds: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> CompiledStateGraph[AgentState, Any, AgentState, AgentState]:
-    """Build an explicit agent-tool loop graph with a fixed step limit."""
+    """Build an explicit agent-tool loop graph with step limits and explicit retries."""
     tool_list = list(tools)
     tool_map = {tool.name: tool for tool in tool_list}
     active_bound = model.bind_tools(tool_list) if tool_list else model
@@ -73,18 +91,80 @@ def build_agent_graph(
         )
 
         temperature_applied = state.temperature_applied
-        try:
-            response = active_bound.invoke(call_messages)
-        except Exception as exc:
-            if temperature_applied and is_temperature_rejection(exc):
-                no_temp_model = strip_temperature(model)
-                active_bound = no_temp_model.bind_tools(tool_list) if tool_list else no_temp_model
-                temperature_applied = False
+        next_step = state.step_count + 1
+        call_retries = 0
+        call_wait = 0.0
+        transient_attempt = 0
+        pure_model_seconds = 0.0
+        response: BaseMessage | None = None
+        last_error: BaseException | None = None
+
+        while True:
+            t0 = time.perf_counter()
+            try:
                 response = active_bound.invoke(call_messages)
-            else:
+                pure_model_seconds += time.perf_counter() - t0
+                break
+            except Exception as exc:
+                pure_model_seconds += time.perf_counter() - t0
+                if temperature_applied and is_temperature_rejection(exc):
+                    no_temp_model = strip_temperature(model)
+                    active_bound = (
+                        no_temp_model.bind_tools(tool_list) if tool_list else no_temp_model
+                    )
+                    temperature_applied = False
+                    call_retries += 1
+                    continue
+
+                if is_retryable_provider_error(exc) and transient_attempt < max_retries:
+                    backoff = retry_base_wait_seconds * (2**transient_attempt)
+                    transient_attempt += 1
+                    call_retries += 1
+                    if backoff > 0:
+                        sleep_fn(backoff)
+                        call_wait += backoff
+                    continue
+
+                if is_provider_error(exc):
+                    last_error = exc
+                    break
                 raise
 
-        next_step = state.step_count + 1
+        timing = ModelCallTiming(
+            step=next_step,
+            model_seconds=round(pure_model_seconds, 4),
+            retries=call_retries,
+            wait_seconds=round(call_wait, 4),
+        )
+        updated_calls = [*state.model_calls, timing]
+        total_model_sec = round(state.model_seconds + pure_model_seconds, 4)
+        total_retries = state.retry_count + call_retries
+        total_wait = round(state.wait_seconds + call_wait, 4)
+
+        if last_error is not None or response is None:
+            err_text = (
+                f"{type(last_error).__name__}: {last_error}"
+                if last_error is not None
+                else "Unknown provider error"
+            )
+            err_type = (
+                "quota_exhausted"
+                if last_error is not None and is_quota_exhausted(last_error)
+                else "provider_error"
+            )
+            return {
+                "step_count": next_step,
+                "temperature_applied": temperature_applied,
+                "status": "error",
+                "error_type": err_type,
+                "error_message": err_text,
+                "model_calls": updated_calls,
+                "model_seconds": total_model_sec,
+                "retry_count": total_retries,
+                "wait_seconds": total_wait,
+                "terminated_reason": err_type,
+            }
+
         has_tool_calls = isinstance(response, AIMessage) and bool(response.tool_calls)
         reason = None if has_tool_calls else "completed"
         if has_tool_calls and next_step >= effective_max_steps:
@@ -94,6 +174,11 @@ def build_agent_graph(
             "messages": [response],
             "step_count": next_step,
             "temperature_applied": temperature_applied,
+            "status": "ok",
+            "model_calls": updated_calls,
+            "model_seconds": total_model_sec,
+            "retry_count": total_retries,
+            "wait_seconds": total_wait,
             "terminated_reason": reason,
         }
 
@@ -134,7 +219,7 @@ def build_agent_graph(
 
     def should_continue(state: AgentState) -> Literal["tools", "__end__"]:
         effective_max_steps = state.max_steps if state.max_steps > 0 else max_steps
-        if state.terminated_reason is not None:
+        if state.status == "error" or state.terminated_reason is not None:
             return "__end__"
         if state.step_count >= effective_max_steps:
             return "__end__"

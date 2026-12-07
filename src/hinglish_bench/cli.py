@@ -61,6 +61,7 @@ def run(
             output_dir=output_dir,
             seeds_dir=seeds_dir,
             config=config,
+            status_callback=typer.echo,
         )
     except Exception as exc:  # noqa: BLE001
         typer.echo(f"Run failed: {exc}", err=True)
@@ -98,10 +99,34 @@ def score(
         flag_suffix = f" [{' '.join(flags)}]" if flags else ""
         typer.echo(
             f"[{status}]{flag_suffix} model={item.model_id} lang={item.lang} "
-            f"task={item.task_id} run={item.run_index} | {reason_text}"
+            f"task={item.task_id} run={item.run_index} "
+            f"latency={item.latency_seconds:.3f}s model={item.model_seconds:.3f}s "
+            f"retries={item.retry_count} wait={item.wait_seconds:.3f}s | {reason_text}"
         )
 
-    unknown_cost_count = sum(1 for item in report.runs if not item.cost_known)
+    if report.error_runs:
+        typer.echo("\nErrored runs (excluded from pass@1):")
+        for err_item in report.error_runs:
+            err_kind = f" error_type={err_item.error_type}" if err_item.error_type else ""
+            typer.echo(
+                f"[ERROR] model={err_item.model_id} lang={err_item.lang} "
+                f"task={err_item.task_id} run={err_item.run_index}{err_kind} "
+                f"latency={err_item.latency_seconds:.3f}s model={err_item.model_seconds:.3f}s "
+                f"retries={err_item.retry_count} wait={err_item.wait_seconds:.3f}s | "
+                f"{err_item.error_message or 'provider error'}"
+            )
+
+    if report.aborted_runs:
+        typer.echo("\nAborted runs (excluded from pass@1 and error rate):")
+        for aborted_item in report.aborted_runs:
+            typer.echo(
+                f"[ABORTED] model={aborted_item.model_id} lang={aborted_item.lang} "
+                f"task={aborted_item.task_id} run={aborted_item.run_index} | "
+                f"{aborted_item.error_message or 'aborted: circuit breaker'}"
+            )
+
+    all_scored = [*report.runs, *report.error_runs]
+    unknown_cost_count = sum(1 for item in all_scored if not item.cost_known)
     if unknown_cost_count:
         typer.echo(
             f"Warning: {unknown_cost_count} run(s) had unknown pricing (cost_known=false).",
@@ -109,8 +134,20 @@ def score(
         )
 
     typer.echo("\nAggregate pass@1:")
+    if not report.pass_at_1_by_model_lang:
+        typer.echo("  (no non-error runs)")
     for label, value in report.pass_at_1_by_model_lang.items():
-        typer.echo(f"  {label}: {value:.3f}")
+        n_ok, n_total = report.model_lang_counts.get(label, (0, 0))
+        typer.echo(f"  {label}: {value:.3f} ({n_ok}/{n_total} ok)")
+
+    for label, (n_ok, n_total) in report.model_lang_counts.items():
+        n_err = n_total - n_ok
+        if n_total > 0 and (n_err / n_total) > 0.10:
+            typer.echo(
+                f"Warning: {label} error rate {n_err / n_total:.1%} ({n_err}/{n_total}) "
+                "exceeds 10%.",
+                err=True,
+            )
 
 
 @app.command(name="validate-tasks")

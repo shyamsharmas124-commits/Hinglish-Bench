@@ -8,17 +8,27 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from langchain_anthropic import ChatAnthropic
 from langchain_core.callbacks import CallbackManagerForLLMRun
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatResult
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
 from tests.fakes import ScriptedChatModel
 from typer.testing import CliRunner
 
 from hinglish_bench.cli import app
 from hinglish_bench.config import BenchmarkConfig
+from hinglish_bench.harness.graph import AgentState, build_agent_graph
+from hinglish_bench.harness.models import (
+    create_chat_model,
+    is_quota_exhausted,
+    is_retryable_provider_error,
+)
 from hinglish_bench.harness.runner import run_benchmark
 from hinglish_bench.harness.trajectory import StateDumpRecord, load_trajectory
 from hinglish_bench.scoring.state_diff import score_trajectory_dir
+from hinglish_bench.services.upi.db import UpiService
 from hinglish_bench.tasks.schema import Task
 
 
@@ -36,6 +46,25 @@ class RejectTemperatureChatModel(ScriptedChatModel):
     ) -> ChatResult:
         if self.temperature is not None:
             raise ValueError("Unsupported parameter: 'temperature' does not support 0.0")
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+class TransientFailChatModel(ScriptedChatModel):
+    """Test double that raises transient TimeoutErrors before returning responses."""
+
+    fail_count: int = 1
+    _attempts: int = 0
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        if self._attempts < self.fail_count:
+            self._attempts += 1
+            raise TimeoutError("504 DEADLINE_EXCEEDED")
         return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
@@ -381,6 +410,444 @@ def test_e2e_temperature_rejection_retries_once_without_temperature(tmp_path: Pa
     )
     traj = load_trajectory(paths[0])[0]
     assert traj.temperature_applied is False
+    assert traj.status == "ok"
+    assert len(traj.model_calls) == 2
+    assert traj.retry_count == 1
+    assert traj.model_seconds >= 0.0
     report = score_trajectory_dir(out_dir, task_file)
     assert report.runs[0].passed is True
     assert report.runs[0].temperature_applied is False
+
+
+def test_transient_retry_records_backoff_and_per_call_timing(tmp_path: Path) -> None:
+    """Transient timeout retries with backoff and records retry_count, wait_seconds, timing."""
+    service = UpiService(db_path=tmp_path / "upi.sqlite")
+    try:
+        service.reset_from_seed(Path("data/seeds/upi_default.json"))
+        slept: list[float] = []
+        model = TransientFailChatModel(
+            fail_count=1,
+            responses=[AIMessage(content="Balance is 12000 rupees.")],
+        )
+        graph = build_agent_graph(
+            model=model,
+            tools=service.get_tools(),
+            clock=service.clock,
+            max_steps=5,
+            max_retries=2,
+            retry_base_wait_seconds=1.5,
+            sleep_fn=slept.append,
+        )
+        state = graph.invoke(
+            AgentState(
+                messages=[HumanMessage(content="Mera balance batao.")],
+                step_count=0,
+                max_steps=5,
+            )
+        )
+        assert state["status"] == "ok"
+        assert state["retry_count"] == 1
+        assert state["wait_seconds"] == 1.5
+        assert slept == [1.5]
+        assert len(state["model_calls"]) == 1
+        assert state["model_calls"][0].retries == 1
+        assert state["model_calls"][0].wait_seconds == 1.5
+    finally:
+        service.dispose()
+
+
+def test_e2e_provider_error_excluded_from_pass_at_1_and_listed_separately(tmp_path: Path) -> None:
+    """Exhausted provider errors get status=error, excluded from pass@1, listed separately."""
+    task = Task.model_validate(
+        {
+            "id": "e2e-err-001",
+            "category": "upi_balance",
+            "difficulty": "easy",
+            "services": ["upi"],
+            "utterance_hinglish_roman": "Mera balance check karo abhi.",
+            "utterance_english": "Check my balance right now.",
+            "seed_state_id": "upi_default",
+            "expected_final_state": {},
+            "expect_no_state_change": True,
+            "annotator_id": "ann-01",
+            "reviewer_id": "rev-01",
+        }
+    )
+    task_file = tmp_path / "err_tasks.jsonl"
+    _write_tasks(task_file, [task])
+    out_dir = tmp_path / "err_runs"
+
+    ok_model = ScriptedChatModel(responses=[AIMessage(content="Your balance is 12000 rupees.")])
+    ok_model_2 = ScriptedChatModel(responses=[AIMessage(content="Your balance is 12000 rupees.")])
+    err_model = TransientFailChatModel(fail_count=5, responses=[])
+
+    # Run 2 hinglish runs (1 ok, 1 error -> 1/2 ok, 50% error rate) and 1 english error (0/1 ok).
+    run_benchmark(
+        task_file=task_file,
+        model_name="claude-haiku-5-5",
+        runs=1,
+        lang="hinglish",
+        output_dir=out_dir,
+        config=BenchmarkConfig(max_retries=1, retry_base_wait_seconds=0.0),
+        model_factory=lambda *_: ok_model,
+    )
+    # Second hinglish run as run1 (error) to exercise mixed n_ok/n_total in same (model, lang)
+    err_paths_hi = run_benchmark(
+        task_file=task_file,
+        model_name="claude-haiku-5-5",
+        runs=1,
+        lang="hinglish",
+        output_dir=out_dir / "tmp_hi",
+        config=BenchmarkConfig(max_retries=1, retry_base_wait_seconds=0.0),
+        model_factory=lambda *_: err_model,
+    )
+    for ext in (".jsonl", ".state.json"):
+        src = err_paths_hi[0].with_suffix(ext)
+        dst = out_dir / f"claude-haiku-5-5__e2e-err-001__hinglish__run1{ext}"
+        dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # Separate clean model with 0% error rate -> should NOT trigger >10% warning
+    run_benchmark(
+        task_file=task_file,
+        model_name="claude-sonnet-5-5",
+        runs=1,
+        lang="english",
+        output_dir=out_dir,
+        config=BenchmarkConfig(max_retries=1, retry_base_wait_seconds=0.0),
+        model_factory=lambda *_: ok_model_2,
+    )
+
+    err_paths = run_benchmark(
+        task_file=task_file,
+        model_name="claude-haiku-5-5",
+        runs=1,
+        lang="english",
+        output_dir=out_dir,
+        config=BenchmarkConfig(max_retries=1, retry_base_wait_seconds=0.0),
+        model_factory=lambda *_: err_model,
+    )
+
+    err_traj = load_trajectory(err_paths[0])[0]
+    assert err_traj.status == "error"
+    assert err_traj.retry_count == 1
+    assert err_traj.error_message is not None and "504" in err_traj.error_message
+
+    runner = CliRunner()
+    score_res = runner.invoke(app, ["score", str(out_dir), "--task-file", str(task_file)])
+    assert score_res.exit_code == 0, score_res.output
+    assert "Errored runs (excluded from pass@1):" in score_res.output
+    assert "[ERROR]" in score_res.output
+    assert "claude-haiku-5-5 [hinglish]: 1.000 (1/2 ok)" in score_res.output
+    assert "claude-sonnet-5-5 [english]: 1.000 (1/1 ok)" in score_res.output
+    assert "claude-haiku-5-5 [english]:" not in score_res.output
+    assert (
+        "Warning: claude-haiku-5-5 [hinglish] error rate 50.0% (1/2) exceeds 10%."
+        in score_res.output
+    )
+    assert (
+        "Warning: claude-haiku-5-5 [english] error rate 100.0% (1/1) exceeds 10%."
+        in score_res.output
+    )
+    assert "Warning: claude-sonnet-5-5" not in score_res.output
+
+    report = score_trajectory_dir(out_dir, task_file)
+    assert len(report.runs) == 2
+    assert len(report.error_runs) == 2
+    assert report.pass_at_1_by_model_lang == {
+        "claude-haiku-5-5 [hinglish]": 1.0,
+        "claude-sonnet-5-5 [english]": 1.0,
+    }
+    assert report.model_lang_counts == {
+        "claude-haiku-5-5 [english]": (0, 1),
+        "claude-haiku-5-5 [hinglish]": (1, 2),
+        "claude-sonnet-5-5 [english]": (1, 1),
+    }
+
+
+def test_create_chat_model_sets_timeout_and_disables_hidden_sdk_retries() -> None:
+    """Provider clients honor default 60s + per-model timeout overrides and disable SDK retries."""
+    default_cfg = BenchmarkConfig()
+    assert default_cfg.request_timeout_seconds == 60.0
+    assert default_cfg.timeout_for_model("gemini-3.8-flash") == 60.0
+
+    cfg = BenchmarkConfig(
+        request_timeout_seconds=45.0,
+        model_timeouts={"gemini-3.8-flash": 120.0, "openai/gpt-4o": 30.0},
+        google_api_key="test-key",
+        anthropic_api_key="test-key",
+        openai_api_key="test-key",
+    )
+    g = create_chat_model("gemini-3.8-flash", cfg)
+    a = create_chat_model("claude-haiku-5-5", cfg)
+    o = create_chat_model("openai/gpt-4o", cfg)
+    assert isinstance(g, ChatGoogleGenerativeAI)
+    assert isinstance(a, ChatAnthropic)
+    assert isinstance(o, ChatOpenAI)
+    assert g.timeout == 120.0
+    assert g.max_retries == 1
+    assert a.default_request_timeout == 45.0
+    assert a.max_retries == 0
+    assert o.request_timeout == 30.0
+    assert o.max_retries == 0
+
+
+def test_circuit_breaker_aborts_remaining_runs_and_resets_on_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After N consecutive errors, remaining runs abort with 'aborted: circuit breaker'."""
+    task = Task.model_validate(
+        {
+            "id": "e2e-cb-001",
+            "category": "upi_balance",
+            "difficulty": "easy",
+            "services": ["upi"],
+            "utterance_hinglish_roman": "Mera balance check karo abhi.",
+            "utterance_english": "Check my balance right now.",
+            "seed_state_id": "upi_default",
+            "expected_final_state": {},
+            "expect_no_state_change": True,
+            "annotator_id": "ann-01",
+            "reviewer_id": "rev-01",
+        }
+    )
+    task_file = tmp_path / "cb_tasks.jsonl"
+    _write_tasks(task_file, [task])
+
+    # Part 1: Default threshold=3 across 5 runs via CLI `run`
+    out_cli = tmp_path / "cb_cli_runs"
+
+    class CountingFailModel(ScriptedChatModel):
+        calls: int = 0
+
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.calls += 1
+            raise TimeoutError("429 RESOURCE_EXHAUSTED")
+
+    fail_model = CountingFailModel()
+    monkeypatch.setenv("HINGLISH_BENCH_MAX_RETRIES", "0")
+    monkeypatch.setattr("hinglish_bench.harness.runner.create_chat_model", lambda *_: fail_model)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "run",
+            "--task-file",
+            str(task_file),
+            "--model",
+            "gemini-3.8-flash",
+            "--runs",
+            "5",
+            "--lang",
+            "hinglish",
+            "--output-dir",
+            str(out_cli),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "Circuit breaker tripped for model=gemini-3.8-flash" in res.output
+    assert "3 consecutive provider errors" in res.output
+    assert fail_model.calls == 3
+
+    for idx in range(3):
+        rec = load_trajectory(out_cli / f"gemini-3.8-flash__e2e-cb-001__hinglish__run{idx}.jsonl")[
+            0
+        ]
+        assert rec.status == "error"
+        assert rec.error_message is not None and "429 RESOURCE_EXHAUSTED" in rec.error_message
+
+    for idx in (3, 4):
+        rec = load_trajectory(out_cli / f"gemini-3.8-flash__e2e-cb-001__hinglish__run{idx}.jsonl")[
+            0
+        ]
+        assert rec.status == "aborted"
+        assert rec.error_type == "circuit_breaker"
+        assert rec.error_message == "aborted: circuit breaker"
+        assert rec.terminated_reason == "circuit_breaker"
+
+    # Part 2: Configurable threshold=2 resets on a successful run: [err, ok, err, err, ok]
+    class SequenceModel(ScriptedChatModel):
+        outcomes: list[bool]
+        _idx: int = 0
+        calls: int = 0
+
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.calls += 1
+            ok = self.outcomes[self._idx]
+            self._idx += 1
+            if not ok:
+                raise TimeoutError("504 DEADLINE_EXCEEDED")
+            return ChatResult(
+                generations=[
+                    super()
+                    ._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+                    .generations[0]
+                ]
+            )
+
+    seq_model = SequenceModel(
+        outcomes=[False, True, False, False, True],
+        responses=[AIMessage(content="Balance is 12000."), AIMessage(content="Should not run.")],
+    )
+    out_seq = tmp_path / "cb_seq_runs"
+    notices: list[str] = []
+    paths = run_benchmark(
+        task_file=task_file,
+        model_name="claude-haiku-5-5",
+        runs=5,
+        lang="english",
+        output_dir=out_seq,
+        config=BenchmarkConfig(
+            max_retries=0,
+            retry_base_wait_seconds=0.0,
+            circuit_breaker_threshold=2,
+        ),
+        model_factory=lambda *_: seq_model,
+        status_callback=notices.append,
+    )
+    assert len(paths) == 5
+    # Run 0: err (1), Run 1: ok (resets), Run 2: err (1), Run 3: err (2 -> trips), Run 4: aborted.
+    assert seq_model.calls == 4
+    assert len(notices) == 1
+    assert "2 consecutive provider errors" in notices[0]
+
+    aborted = load_trajectory(paths[4])[0]
+    assert aborted.status == "aborted"
+    assert aborted.error_type == "circuit_breaker"
+    assert aborted.error_message == "aborted: circuit breaker"
+    report = score_trajectory_dir(out_seq, task_file)
+    assert len(report.runs) == 1
+    assert len(report.error_runs) == 3
+    assert len(report.aborted_runs) == 1
+    assert report.model_lang_counts == {"claude-haiku-5-5 [english]": (1, 4)}
+
+
+def test_quota_exhausted_429_no_retry_immediate_breaker_and_excluded_from_error_rate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """429/RESOURCE_EXHAUSTED with retry-after > 60s skips retries and trips breaker."""
+
+    class FakeQuotaError(Exception):
+        def __init__(self, message: str, retry_after: float | None = None) -> None:
+            super().__init__(message)
+            if retry_after is not None:
+                self.retry_after = retry_after
+
+    daily_quota_exc = FakeQuotaError(
+        "429 RESOURCE_EXHAUSTED: Quota exceeded. {'retryDelay': '54032s'}"
+    )
+    short_rate_exc = FakeQuotaError("429 RESOURCE_EXHAUSTED", retry_after=15.0)
+    header_quota_exc = FakeQuotaError("429 Too Many Requests", retry_after=120.0)
+
+    assert is_quota_exhausted(daily_quota_exc) is True
+    assert is_retryable_provider_error(daily_quota_exc) is False
+    assert is_quota_exhausted(header_quota_exc) is True
+    assert is_retryable_provider_error(header_quota_exc) is False
+    assert is_quota_exhausted(short_rate_exc) is False
+    assert is_retryable_provider_error(short_rate_exc) is True
+
+    task = Task.model_validate(
+        {
+            "id": "e2e-qe-001",
+            "category": "upi_balance",
+            "difficulty": "easy",
+            "services": ["upi"],
+            "utterance_hinglish_roman": "Mera balance check karo abhi.",
+            "utterance_english": "Check my balance right now.",
+            "seed_state_id": "upi_default",
+            "expected_final_state": {},
+            "expect_no_state_change": True,
+            "annotator_id": "ann-01",
+            "reviewer_id": "rev-01",
+        }
+    )
+    task_file = tmp_path / "qe_tasks.jsonl"
+    _write_tasks(task_file, [task])
+    out_dir = tmp_path / "qe_runs"
+
+    # First produce 1 ok english run, then 1 quota_exhausted run + 2 aborted runs.
+    # Call 1 succeeds, call 2 raises 429 RESOURCE_EXHAUSTED with retryDelay 54032s.
+    class QuotaOnSecondCallModel(ScriptedChatModel):
+        calls: int = 0
+
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.calls += 1
+            if self.calls == 1:
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            raise FakeQuotaError("429 RESOURCE_EXHAUSTED: Quota exceeded. {'retryDelay': '54032s'}")
+
+    model = QuotaOnSecondCallModel(responses=[AIMessage(content="Balance is 12000.")])
+    notices: list[str] = []
+    paths = run_benchmark(
+        task_file=task_file,
+        model_name="gemini-3.8-flash",
+        runs=4,
+        lang="english",
+        output_dir=out_dir,
+        config=BenchmarkConfig(
+            max_retries=2,
+            retry_base_wait_seconds=5.0,
+            circuit_breaker_threshold=3,
+        ),
+        model_factory=lambda *_: model,
+        status_callback=notices.append,
+    )
+    assert len(paths) == 4
+    # Run 0 ok (1 call), Run 1 fails without retrying (1 call), Runs 2 & 3 aborted (0 calls).
+    assert model.calls == 2
+    assert len(notices) == 1
+    assert "quota_exhausted" in notices[0]
+
+    rec_ok = load_trajectory(paths[0])[0]
+    assert rec_ok.status == "ok"
+
+    rec_qe = load_trajectory(paths[1])[0]
+    assert rec_qe.status == "error"
+    assert rec_qe.error_type == "quota_exhausted"
+    assert rec_qe.retry_count == 0
+    assert rec_qe.wait_seconds == 0.0
+    assert rec_qe.terminated_reason == "quota_exhausted"
+
+    for idx in (2, 3):
+        rec_aborted = load_trajectory(paths[idx])[0]
+        assert rec_aborted.status == "aborted"
+        assert rec_aborted.error_type == "circuit_breaker"
+        assert rec_aborted.error_message == "aborted: circuit breaker"
+        assert rec_aborted.terminated_reason == "circuit_breaker"
+
+    report = score_trajectory_dir(out_dir, task_file)
+    assert len(report.runs) == 1
+    assert len(report.error_runs) == 1
+    assert len(report.aborted_runs) == 2
+    # Aborted runs excluded from denominator: 1 ok / 2 non-aborted (50% error rate, 100% pass@1).
+    assert report.pass_at_1_by_model_lang == {"gemini-3.8-flash [english]": 1.0}
+    assert report.model_lang_counts == {"gemini-3.8-flash [english]": (1, 2)}
+
+    cli_runner = CliRunner()
+    res = cli_runner.invoke(app, ["score", str(out_dir), "--task-file", str(task_file)])
+    assert res.exit_code == 0, res.output
+    assert "1.000 (1/2 ok)" in res.output
+    assert "error rate 50.0% (1/2) exceeds 10%." in res.output
+    assert "error_type=quota_exhausted" in res.output
+    assert "Aborted runs (excluded from pass@1 and error rate):" in res.output
+    assert "[ABORTED]" in res.output

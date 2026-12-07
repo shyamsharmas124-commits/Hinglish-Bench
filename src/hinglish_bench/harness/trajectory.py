@@ -12,6 +12,16 @@ from pydantic import BaseModel, Field
 from hinglish_bench.services.base import IST
 
 Language = Literal["hinglish", "english"]
+RunStatus = Literal["ok", "error", "aborted"]
+
+
+class ModelCallTiming(BaseModel):
+    """Timing and retry telemetry for a single model invocation step."""
+
+    step: int = Field(ge=0)
+    model_seconds: float = Field(ge=0.0)
+    retries: int = Field(default=0, ge=0)
+    wait_seconds: float = Field(default=0.0, ge=0.0)
 
 
 class TrajectoryRecord(BaseModel):
@@ -22,13 +32,20 @@ class TrajectoryRecord(BaseModel):
     lang: Language = "hinglish"
     run_index: int = Field(ge=0)
     run_date: str = Field(default_factory=lambda: datetime.now(IST).isoformat())
+    status: RunStatus = "ok"
+    error_type: str | None = None
+    error_message: str | None = None
     messages: list[dict[str, Any]] = Field(default_factory=list)
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     tool_results: list[dict[str, Any]] = Field(default_factory=list)
+    model_calls: list[ModelCallTiming] = Field(default_factory=list)
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
     total_tokens: int = Field(default=0, ge=0)
     latency_seconds: float = Field(default=0.0, ge=0.0)
+    model_seconds: float = Field(default=0.0, ge=0.0)
+    retry_count: int = Field(default=0, ge=0)
+    wait_seconds: float = Field(default=0.0, ge=0.0)
     cost_usd: float | None = Field(default=None, ge=0.0)
     cost_known: bool = True
     temperature_applied: bool = True

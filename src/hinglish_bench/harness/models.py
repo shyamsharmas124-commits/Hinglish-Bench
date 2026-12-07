@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -49,6 +50,124 @@ def is_temperature_rejection(exc: BaseException) -> bool:
     return "temperature" in str(exc).lower()
 
 
+def extract_retry_after_seconds(exc: BaseException) -> float | None:
+    """Extract retry-after delay in seconds from exception attributes, headers, or text."""
+    attr_val = getattr(exc, "retry_after", None)
+    if isinstance(attr_val, int | float):
+        return float(attr_val)
+
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        for header_name in ("retry-after", "Retry-After"):
+            raw = headers.get(header_name)
+            if raw is not None:
+                try:
+                    return float(raw)
+                except TypeError, ValueError:
+                    pass
+
+    text = str(exc)
+    # Match Google RPC retryDelay ('54032s') or 'retry-after: 120s'
+    delay_match = re.search(
+        r"(?:retry[_-]?after|retrydelay)['\"\s:=]+(\d+(?:\.\d+)?)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)?\b",
+        text,
+        re.IGNORECASE,
+    )
+    if delay_match:
+        return _scale_duration(float(delay_match.group(1)), delay_match.group(2))
+
+    # Match phrases like 'Please retry in 15h32.3s.' or 'retry in 90s'
+    in_match = re.search(
+        r"retry\s+in\s+(?:(\d+(?:\.\d+)?)h)?\s*(?:(\d+(?:\.\d+)?)m)?\s*(?:(\d+(?:\.\d+)?)s)?",
+        text,
+        re.IGNORECASE,
+    )
+    if in_match and any(in_match.groups()):
+        hours = float(in_match.group(1) or 0.0)
+        minutes = float(in_match.group(2) or 0.0)
+        seconds = float(in_match.group(3) or 0.0)
+        return hours * 3600.0 + minutes * 60.0 + seconds
+
+    return None
+
+
+def _scale_duration(value: float, unit: str | None) -> float:
+    if not unit:
+        return value
+    u = unit.lower()
+    if u.startswith("h"):
+        return value * 3600.0
+    if u.startswith("m"):
+        return value * 60.0
+    return value
+
+
+def is_quota_exhausted(exc: BaseException) -> bool:
+    """Return True when a 429/RESOURCE_EXHAUSTED error carries retry-after > 60s."""
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    is_rate_or_quota = (
+        status_code == 429
+        or "429" in msg
+        or "resource_exhausted" in msg
+        or "quota" in msg
+        or "rate limit" in msg
+        or "ratelimit" in msg
+    )
+    if not is_rate_or_quota:
+        return False
+    retry_after = extract_retry_after_seconds(exc)
+    return retry_after is not None and retry_after > 60.0
+
+
+def is_retryable_provider_error(exc: BaseException) -> bool:
+    """Return True for transient 429, 5xx, connection, or timeout provider errors."""
+    if is_quota_exhausted(exc):
+        return False
+    if isinstance(exc, TimeoutError):
+        return True
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if isinstance(status_code, int) and (status_code == 429 or 500 <= status_code < 600):
+        return True
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    markers = (
+        "429",
+        "rate limit",
+        "ratelimit",
+        "too many requests",
+        "500",
+        "502",
+        "503",
+        "504",
+        "deadline_exceeded",
+        "gateway timeout",
+        "timed out",
+        "timeout",
+        "service unavailable",
+        "internal server error",
+        "overloaded",
+    )
+    return any(marker in msg for marker in markers)
+
+
+def is_provider_error(exc: BaseException) -> bool:
+    """Return True when `exc` originated from a provider/transport failure."""
+    if is_quota_exhausted(exc) or is_retryable_provider_error(exc):
+        return True
+    exc_module = type(exc).__module__.lower()
+    return any(
+        pkg in exc_module
+        for pkg in (
+            "langchain_google_genai",
+            "google.genai",
+            "anthropic",
+            "openai",
+            "httpx",
+        )
+    )
+
+
 def strip_temperature(model: BaseChatModel) -> BaseChatModel:
     """Return a shallow copy of `model` with `temperature=None` so it is omitted on invoke."""
     if hasattr(model, "temperature"):
@@ -62,7 +181,7 @@ def create_chat_model(
     *,
     include_temperature: bool = True,
 ) -> BaseChatModel:
-    """Create a temperature-0 LangChain chat model from a `provider/model` or model ID."""
+    """Create a temperature-0 LangChain chat model with explicit timeout and no hidden retries."""
     cfg = config or BenchmarkConfig.from_env()
 
     if "/" in model_name:
@@ -72,6 +191,7 @@ def create_chat_model(
 
     provider_norm = provider.lower()
     temperature = cfg.temperature if include_temperature else None
+    request_timeout = cfg.timeout_for_model(model_name)
 
     if provider_norm == "anthropic":
         if not cfg.anthropic_api_key:
@@ -79,6 +199,8 @@ def create_chat_model(
         return ChatAnthropic(
             model_name=model_id,
             temperature=temperature,
+            default_request_timeout=request_timeout,
+            max_retries=0,
             api_key=SecretStr(cfg.anthropic_api_key),
         )
 
@@ -88,6 +210,8 @@ def create_chat_model(
         return ChatOpenAI(
             model=model_id,
             temperature=temperature,
+            request_timeout=request_timeout,
+            max_retries=0,
             api_key=SecretStr(cfg.openai_api_key),
         )
 
@@ -97,6 +221,8 @@ def create_chat_model(
         return ChatGoogleGenerativeAI(
             model=model_id,
             temperature=temperature,
+            timeout=request_timeout,
+            max_retries=1,
             google_api_key=cfg.google_api_key,
         )
 
@@ -106,6 +232,8 @@ def create_chat_model(
         return ChatOpenAI(
             model=model_id,
             temperature=temperature,
+            request_timeout=request_timeout,
+            max_retries=0,
             api_key=SecretStr(cfg.openrouter_api_key),
             base_url=cfg.openrouter_base_url,
         )

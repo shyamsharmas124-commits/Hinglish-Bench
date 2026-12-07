@@ -8,7 +8,12 @@ from typing import get_args
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from sqlmodel import Session
 
-from hinglish_bench.scoring.state_diff import check_must_not_do, compare_state
+from hinglish_bench.scoring.state_diff import (
+    IGNORED_STATE_FIELDS,
+    IGNORED_TOOL_ARG_FIELDS,
+    check_must_not_do,
+    compare_state,
+)
 from hinglish_bench.services.base import IdempotencyKeyConflictError
 from hinglish_bench.services.railway.db import RailwayService
 from hinglish_bench.services.railway.tools import BookTicketResult, RailwayToolError
@@ -251,6 +256,99 @@ def test_must_not_do_exact_matching_and_no_substring_fallback() -> None:
     violations = check_must_not_do(matching, calls)
     assert len(violations) == 1
     assert "forbidden recipient" in violations[0]
+
+
+def test_free_text_note_ignored_and_amount_checked() -> None:
+    """Same send_money with different note casing passes; different amount fails."""
+    assert "note" in IGNORED_STATE_FIELDS["upi_transactions"]
+    assert "note" in IGNORED_TOOL_ARG_FIELDS["send_money"]
+
+    seed_state = {
+        "upi": {
+            "tables": {
+                "upi_accounts": [{"upi_id": "aarav.mehta@mockupi", "balance_paise": 1_200_000}],
+                "upi_transactions": [{"tx_id": "TXN-001"}],
+            }
+        }
+    }
+    expected_final = {
+        "upi": {
+            "tables": {
+                "upi_accounts": [{"upi_id": "aarav.mehta@mockupi", "balance_paise": 1_150_000}],
+                "upi_transactions": [
+                    {
+                        "sender_upi": "aarav.mehta@mockupi",
+                        "receiver_upi": "priya.nair@mockupi",
+                        "amount_paise": 50_000,
+                        "note": "lunch split",
+                    }
+                ],
+            }
+        }
+    }
+
+    different_note_casing = {
+        "upi": {
+            "tables": {
+                "upi_accounts": [{"upi_id": "aarav.mehta@mockupi", "balance_paise": 1_150_000}],
+                "upi_transactions": [
+                    {"tx_id": "TXN-001"},
+                    {
+                        "tx_id": "TXN-002",
+                        "sender_upi": "aarav.mehta@mockupi",
+                        "receiver_upi": "priya.nair@mockupi",
+                        "amount_paise": 50_000,
+                        "note": "Lunch Split",
+                    },
+                ],
+            }
+        }
+    }
+    pass_res = compare_state(
+        different_note_casing,
+        expected_final,
+        seed_state=seed_state,
+        must_not_do=[
+            MustNotDo(
+                tool="send_money",
+                args_match={
+                    "payee_vpa": "priya.nair@mockupi",
+                    "amount": 500,
+                    "note": "lunch split",
+                },
+                max_calls=1,
+                reason="only once",
+            )
+        ],
+        tool_calls=[
+            {
+                "name": "send_money",
+                "args": {"payee_vpa": "priya.nair@mockupi", "amount": 500, "note": "Lunch Split"},
+            }
+        ],
+    )
+    assert pass_res.passed is True
+
+    different_amount = {
+        "upi": {
+            "tables": {
+                "upi_accounts": [{"upi_id": "aarav.mehta@mockupi", "balance_paise": 1_160_000}],
+                "upi_transactions": [
+                    {"tx_id": "TXN-001"},
+                    {
+                        "tx_id": "TXN-002",
+                        "sender_upi": "aarav.mehta@mockupi",
+                        "receiver_upi": "priya.nair@mockupi",
+                        "amount_paise": 40_000,
+                        "note": "lunch split",
+                    },
+                ],
+            }
+        }
+    }
+    fail_res = compare_state(different_amount, expected_final, seed_state=seed_state)
+    assert fail_res.passed is False
+    assert fail_res.mismatches
 
 
 def test_idempotency_replay_and_conflict_upi(tmp_path: Path) -> None:

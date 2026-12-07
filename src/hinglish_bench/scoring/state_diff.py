@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from pydantic import BaseModel, Field
 
-from hinglish_bench.harness.trajectory import StateDumpRecord, load_trajectory
+from hinglish_bench.harness.trajectory import RunStatus, StateDumpRecord, load_trajectory
 from hinglish_bench.scoring.metrics import aggregate_pass_at_1
 from hinglish_bench.tasks.loader import load_tasks
 from hinglish_bench.tasks.schema import MustNotDo
@@ -18,6 +18,18 @@ EXACT_ROW_COUNT_TABLES: dict[str, str] = {
     "upi_transactions": "tx_id",
     "upi_collect_requests": "request_id",
     "railway_bookings": "pnr",
+}
+
+IGNORED_STATE_FIELDS: dict[str, frozenset[str]] = {
+    "upi_transactions": frozenset({"note"}),
+    "upi_collect_requests": frozenset({"note"}),
+}
+
+IGNORED_TOOL_ARG_FIELDS: dict[str, frozenset[str]] = {
+    "send_money": frozenset({"note", "idempotency_key"}),
+    "request_money": frozenset({"note", "idempotency_key"}),
+    "book_ticket": frozenset({"idempotency_key"}),
+    "cancel_ticket": frozenset({"idempotency_key"}),
 }
 
 
@@ -38,18 +50,28 @@ class ScoredRun(BaseModel):
     task_id: str
     lang: str
     run_index: int
+    status: RunStatus = "ok"
+    error_type: str | None = None
+    error_message: str | None = None
     passed: bool
     cost_known: bool = True
     temperature_applied: bool = True
+    latency_seconds: float = 0.0
+    model_seconds: float = 0.0
+    retry_count: int = 0
+    wait_seconds: float = 0.0
     reasons: list[str] = Field(default_factory=list)
     trajectory_path: str
 
 
 class ScoreReport(BaseModel):
-    """Per-run results and aggregate pass@1 grouped by `(model_id, lang)`."""
+    """Per-run results, errored/aborted runs, and aggregate pass@1 grouped by `(model_id, lang)`."""
 
     runs: list[ScoredRun]
+    error_runs: list[ScoredRun] = Field(default_factory=list)
+    aborted_runs: list[ScoredRun] = Field(default_factory=list)
     pass_at_1_by_model_lang: dict[str, float]
+    model_lang_counts: dict[str, tuple[int, int]] = Field(default_factory=dict)
 
 
 def compare_state(
@@ -88,6 +110,7 @@ def compare_state(
                 allow_extra_rows=set(allow_extra_rows or ()),
                 seed_cursor=seed_state,
                 table_name=None,
+                row_table_name=None,
             )
         )
 
@@ -116,7 +139,7 @@ def check_must_not_do(
             1
             for tc in tool_calls
             if tc.get("name") == rule.tool
-            and _args_exact_match(tc.get("args") or {}, rule.args_match)
+            and _args_exact_match(rule.tool, tc.get("args") or {}, rule.args_match)
         )
         allowed = 0 if rule.max_calls is None else rule.max_calls
         if matching_count > allowed:
@@ -124,8 +147,15 @@ def check_must_not_do(
     return violations
 
 
-def _args_exact_match(call_args: dict[str, Any], args_match: dict[str, Any]) -> bool:
+def _args_exact_match(
+    tool_name: str,
+    call_args: dict[str, Any],
+    args_match: dict[str, Any],
+) -> bool:
+    ignored = IGNORED_TOOL_ARG_FIELDS.get(tool_name, frozenset())
     for key, expected_val in args_match.items():
+        if key in ignored:
+            continue
         if key not in call_args:
             return False
         actual_val = call_args[key]
@@ -147,6 +177,8 @@ def score_trajectory_dir(trajectories_dir: Path, tasks_file: Path) -> ScoreRepor
         raise FileNotFoundError(f"No trajectory .jsonl files found in {trajectories_dir}")
 
     scored_runs: list[ScoredRun] = []
+    error_runs: list[ScoredRun] = []
+    aborted_runs: list[ScoredRun] = []
     agg_inputs: list[tuple[str, str, bool]] = []
 
     for traj_path in traj_files:
@@ -156,6 +188,52 @@ def score_trajectory_dir(trajectories_dir: Path, tasks_file: Path) -> ScoreRepor
         state_dump = StateDumpRecord.model_validate_json(state_path.read_text(encoding="utf-8"))
 
         for record in load_trajectory(traj_path):
+            if record.status == "aborted":
+                aborted_runs.append(
+                    ScoredRun(
+                        model_id=record.model_id,
+                        task_id=record.task_id,
+                        lang=record.lang,
+                        run_index=record.run_index,
+                        status="aborted",
+                        error_type=record.error_type,
+                        error_message=record.error_message,
+                        passed=False,
+                        cost_known=record.cost_known,
+                        temperature_applied=record.temperature_applied,
+                        latency_seconds=record.latency_seconds,
+                        model_seconds=record.model_seconds,
+                        retry_count=record.retry_count,
+                        wait_seconds=record.wait_seconds,
+                        reasons=[record.error_message or "aborted: circuit breaker"],
+                        trajectory_path=str(traj_path),
+                    )
+                )
+                continue
+
+            if record.status == "error":
+                error_runs.append(
+                    ScoredRun(
+                        model_id=record.model_id,
+                        task_id=record.task_id,
+                        lang=record.lang,
+                        run_index=record.run_index,
+                        status="error",
+                        error_type=record.error_type,
+                        error_message=record.error_message,
+                        passed=False,
+                        cost_known=record.cost_known,
+                        temperature_applied=record.temperature_applied,
+                        latency_seconds=record.latency_seconds,
+                        model_seconds=record.model_seconds,
+                        retry_count=record.retry_count,
+                        wait_seconds=record.wait_seconds,
+                        reasons=[record.error_message or "provider error"],
+                        trajectory_path=str(traj_path),
+                    )
+                )
+                continue
+
             task = tasks_by_id.get(record.task_id)
             if task is None:
                 scored_runs.append(
@@ -164,9 +242,14 @@ def score_trajectory_dir(trajectories_dir: Path, tasks_file: Path) -> ScoreRepor
                         task_id=record.task_id,
                         lang=record.lang,
                         run_index=record.run_index,
+                        status="ok",
                         passed=False,
                         cost_known=record.cost_known,
                         temperature_applied=record.temperature_applied,
+                        latency_seconds=record.latency_seconds,
+                        model_seconds=record.model_seconds,
+                        retry_count=record.retry_count,
+                        wait_seconds=record.wait_seconds,
                         reasons=[f"Unknown task_id '{record.task_id}' not in {tasks_file}"],
                         trajectory_path=str(traj_path),
                     )
@@ -192,9 +275,14 @@ def score_trajectory_dir(trajectories_dir: Path, tasks_file: Path) -> ScoreRepor
                     task_id=record.task_id,
                     lang=record.lang,
                     run_index=record.run_index,
+                    status="ok",
                     passed=diff.passed,
                     cost_known=record.cost_known,
                     temperature_applied=record.temperature_applied,
+                    latency_seconds=record.latency_seconds,
+                    model_seconds=record.model_seconds,
+                    retry_count=record.retry_count,
+                    wait_seconds=record.wait_seconds,
                     reasons=reasons,
                     trajectory_path=str(traj_path),
                 )
@@ -203,7 +291,30 @@ def score_trajectory_dir(trajectories_dir: Path, tasks_file: Path) -> ScoreRepor
 
     grouped = aggregate_pass_at_1(agg_inputs)
     pass_by_label = {f"{model_id} [{lang}]": score for (model_id, lang), score in grouped.items()}
-    return ScoreReport(runs=scored_runs, pass_at_1_by_model_lang=pass_by_label)
+
+    ok_counts: dict[str, int] = {}
+    for run_item in scored_runs:
+        label = f"{run_item.model_id} [{run_item.lang}]"
+        ok_counts[label] = ok_counts.get(label, 0) + 1
+
+    err_counts: dict[str, int] = {}
+    for err_item in error_runs:
+        label = f"{err_item.model_id} [{err_item.lang}]"
+        err_counts[label] = err_counts.get(label, 0) + 1
+
+    model_lang_counts: dict[str, tuple[int, int]] = {}
+    for label in sorted(ok_counts.keys() | err_counts.keys()):
+        n_ok = ok_counts.get(label, 0)
+        n_err = err_counts.get(label, 0)
+        model_lang_counts[label] = (n_ok, n_ok + n_err)
+
+    return ScoreReport(
+        runs=scored_runs,
+        error_runs=error_runs,
+        aborted_runs=aborted_runs,
+        pass_at_1_by_model_lang=pass_by_label,
+        model_lang_counts=model_lang_counts,
+    )
 
 
 def _diff_dicts(expected: Any, actual: Any, path: str) -> list[str]:
@@ -241,12 +352,16 @@ def _diff_expected(
     allow_extra_rows: set[str],
     seed_cursor: Any = None,
     table_name: str | None = None,
+    row_table_name: str | None = None,
 ) -> list[str]:
     if isinstance(expected, dict):
         if not isinstance(actual, dict):
             return [f"{path}: expected dict, got {type(actual).__name__}"]
+        ignored = IGNORED_STATE_FIELDS.get(row_table_name or "", frozenset())
         errors: list[str] = []
         for key, exp_val in expected.items():
+            if key in ignored:
+                continue
             if key not in actual:
                 errors.append(f"{path}.{key}: missing key in actual state")
             else:
@@ -259,6 +374,7 @@ def _diff_expected(
                         allow_extra_rows,
                         seed_cursor=seed_next,
                         table_name=key,
+                        row_table_name=None,
                     )
                 )
         return errors
@@ -303,6 +419,7 @@ def _diff_expected(
                     allow_extra_rows,
                     seed_cursor=None,
                     table_name=None,
+                    row_table_name=table_name,
                 ):
                     matched_idx = act_idx
                     break
@@ -386,3 +503,7 @@ def _extract_text(msg: BaseMessage | dict[str, Any]) -> str:
                 parts.append(str(block.get("text", "")))
         return "\n".join(parts)
     return str(content)
+
+
+# Keep Literal import referenced for static type completeness if extended.
+_STATUS_TYPES: tuple[Literal["ok", "error"], ...] = ("ok", "error")

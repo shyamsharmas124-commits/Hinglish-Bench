@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
+
+DEFAULT_MODEL_TIMEOUTS: dict[str, float] = {}
 
 
 class BenchmarkConfig(BaseModel):
@@ -15,11 +18,27 @@ class BenchmarkConfig(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=0.0)
     max_steps: int = Field(default=15, ge=1)
     budget_cap_usd: float = Field(default=5.0, ge=0.0)
+    request_timeout_seconds: float = Field(default=60.0, gt=0.0)
+    model_timeouts: dict[str, float] = Field(
+        default_factory=lambda: dict(DEFAULT_MODEL_TIMEOUTS),
+    )
+    max_retries: int = Field(default=2, ge=0)
+    retry_base_wait_seconds: float = Field(default=1.0, ge=0.0)
+    circuit_breaker_threshold: int = Field(default=3, ge=1)
     anthropic_api_key: str | None = None
     openai_api_key: str | None = None
     google_api_key: str | None = None
     openrouter_api_key: str | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
+
+    def timeout_for_model(self, model_name: str) -> float:
+        """Return per-model timeout override if configured, else `request_timeout_seconds`."""
+        if model_name in self.model_timeouts:
+            return self.model_timeouts[model_name]
+        bare_id = model_name.split("/", 1)[-1]
+        if bare_id in self.model_timeouts:
+            return self.model_timeouts[bare_id]
+        return self.request_timeout_seconds
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> BenchmarkConfig:
@@ -29,9 +48,22 @@ class BenchmarkConfig(BaseModel):
             load_dotenv(dotenv_path=dotenv_target)
         budget_raw = os.getenv("HINGLISH_BENCH_BUDGET_CAP_USD", "5.0")
         max_steps_raw = os.getenv("HINGLISH_BENCH_MAX_STEPS", "15")
+        timeout_raw = os.getenv("HINGLISH_BENCH_REQUEST_TIMEOUT_SECONDS", "60.0")
+        max_retries_raw = os.getenv("HINGLISH_BENCH_MAX_RETRIES", "2")
+        circuit_raw = os.getenv("HINGLISH_BENCH_CIRCUIT_BREAKER_THRESHOLD", "3")
+        model_timeouts_raw = os.getenv("HINGLISH_BENCH_MODEL_TIMEOUTS", "")
+        model_timeouts = dict(DEFAULT_MODEL_TIMEOUTS)
+        if model_timeouts_raw.strip():
+            parsed_timeouts = json.loads(model_timeouts_raw)
+            if isinstance(parsed_timeouts, dict):
+                model_timeouts.update({str(k): float(v) for k, v in parsed_timeouts.items()})
         return cls(
             max_steps=int(max_steps_raw),
             budget_cap_usd=float(budget_raw),
+            request_timeout_seconds=float(timeout_raw),
+            model_timeouts=model_timeouts,
+            max_retries=int(max_retries_raw),
+            circuit_breaker_threshold=int(circuit_raw),
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY") or None,
             openai_api_key=os.getenv("OPENAI_API_KEY") or None,
             google_api_key=os.getenv("GOOGLE_API_KEY") or None,

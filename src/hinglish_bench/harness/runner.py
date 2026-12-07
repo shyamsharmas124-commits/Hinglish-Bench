@@ -138,6 +138,7 @@ def run_benchmark(
     seeds_dir: Path = Path("data/seeds"),
     config: BenchmarkConfig | None = None,
     model_factory: ModelFactory | None = None,
+    status_callback: Callable[[str], None] | None = None,
 ) -> list[Path]:
     """Run all tasks in `task_file` and write one trajectory JSONL + state dump per run."""
     if runs < 1:
@@ -160,6 +161,9 @@ def run_benchmark(
 
     written_paths: list[Path] = []
     cumulative_cost = 0.0
+    consecutive_errors = 0
+    circuit_broken = False
+    emit = status_callback or print
 
     for task in tasks:
         utterance = task.utterance_hinglish_roman if lang == "hinglish" else task.utterance_english
@@ -168,6 +172,46 @@ def run_benchmark(
                 raise RuntimeError(
                     f"Budget cap exceeded (${cumulative_cost:.4f} > ${cfg.budget_cap_usd:.4f})"
                 )
+
+            stem = f"{safe_model}__{task.id}__{lang}__run{run_index}"
+            traj_path = output_dir / f"{stem}.jsonl"
+            state_path = output_dir / f"{stem}.state.json"
+
+            if circuit_broken:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    services = _create_services(task, Path(tmp_dir), seeds_dir)
+                    try:
+                        seed_state = {name: svc.dump_state() for name, svc in services.items()}
+                    finally:
+                        for svc in services.values():
+                            svc.dispose()
+                aborted_cost, cost_known = estimate_cost_usd(model_name, 0, 0)
+                record = TrajectoryRecord(
+                    model_id=model_name,
+                    task_id=task.id,
+                    lang=lang,
+                    run_index=run_index,
+                    status="aborted",
+                    error_type="circuit_breaker",
+                    error_message="aborted: circuit breaker",
+                    messages=[_serialize_message(HumanMessage(content=utterance))],
+                    cost_usd=aborted_cost,
+                    cost_known=cost_known,
+                    temperature_applied=initial_temp_applied,
+                    terminated_reason="circuit_breaker",
+                )
+                state_record = StateDumpRecord(
+                    model_id=model_name,
+                    task_id=task.id,
+                    lang=lang,
+                    run_index=run_index,
+                    seed_state=seed_state,
+                    final_state=seed_state,
+                )
+                write_trajectory(record, traj_path, overwrite=True)
+                write_state_dump(state_record, state_path)
+                written_paths.append(traj_path)
+                continue
 
             with tempfile.TemporaryDirectory() as tmp_dir:
                 services = _create_services(task, Path(tmp_dir), seeds_dir)
@@ -182,6 +226,8 @@ def run_benchmark(
                         tools=tools,
                         clock=primary_clock,
                         max_steps=cfg.max_steps,
+                        max_retries=cfg.max_retries,
+                        retry_base_wait_seconds=cfg.retry_base_wait_seconds,
                     )
 
                     start = time.perf_counter()
@@ -204,28 +250,38 @@ def run_benchmark(
                     if cost_usd is not None:
                         cumulative_cost += cost_usd
                     temp_applied = bool(final_graph_state.get("temperature_applied", True))
+                    run_status = final_graph_state.get("status", "ok")
+                    err_type = final_graph_state.get("error_type")
+                    err_msg = final_graph_state.get("error_message")
+                    model_calls = list(final_graph_state.get("model_calls", []))
+                    model_seconds = float(final_graph_state.get("model_seconds", 0.0))
+                    retry_count = int(final_graph_state.get("retry_count", 0))
+                    wait_seconds = float(final_graph_state.get("wait_seconds", 0.0))
 
                     final_state = {name: svc.dump_state() for name, svc in services.items()}
                 finally:
                     for svc in services.values():
                         svc.dispose()
 
-            stem = f"{safe_model}__{task.id}__{lang}__run{run_index}"
-            traj_path = output_dir / f"{stem}.jsonl"
-            state_path = output_dir / f"{stem}.state.json"
-
             record = TrajectoryRecord(
                 model_id=model_name,
                 task_id=task.id,
                 lang=lang,
                 run_index=run_index,
+                status=run_status,
+                error_type=err_type,
+                error_message=err_msg,
                 messages=[_serialize_message(m) for m in messages],
                 tool_calls=tool_calls,
                 tool_results=tool_results,
+                model_calls=model_calls,
                 input_tokens=in_tok,
                 output_tokens=out_tok,
                 total_tokens=tot_tok,
                 latency_seconds=round(latency, 4),
+                model_seconds=round(model_seconds, 4),
+                retry_count=retry_count,
+                wait_seconds=round(wait_seconds, 4),
                 cost_usd=cost_usd,
                 cost_known=cost_known,
                 temperature_applied=temp_applied,
@@ -243,6 +299,24 @@ def run_benchmark(
             write_trajectory(record, traj_path, overwrite=True)
             write_state_dump(state_record, state_path)
             written_paths.append(traj_path)
+
+            if run_status == "error":
+                consecutive_errors += 1
+                if err_type == "quota_exhausted" and not circuit_broken:
+                    circuit_broken = True
+                    emit(
+                        f"Circuit breaker tripped immediately for model={model_name} "
+                        "due to quota_exhausted; aborting remaining runs."
+                    )
+                elif consecutive_errors >= cfg.circuit_breaker_threshold and not circuit_broken:
+                    circuit_broken = True
+                    emit(
+                        f"Circuit breaker tripped for model={model_name} after "
+                        f"{consecutive_errors} consecutive provider errors; "
+                        "aborting remaining runs."
+                    )
+            else:
+                consecutive_errors = 0
 
     return written_paths
 
