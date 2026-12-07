@@ -49,6 +49,8 @@ class TrajectoryRecord(BaseModel):
     wait_seconds: float = Field(default=0.0, ge=0.0)
     cost_usd: float | None = Field(default=None, ge=0.0)
     cost_known: bool = True
+    cost_note: str | None = None
+    model_params: dict[str, Any] = Field(default_factory=dict)
     temperature_applied: bool = True
     terminated_reason: str | None = None
 

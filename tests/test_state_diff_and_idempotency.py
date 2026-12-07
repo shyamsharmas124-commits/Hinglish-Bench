@@ -470,3 +470,116 @@ def test_idempotency_conflict_railway_and_error_unions(tmp_path: Path) -> None:
         assert counters[0]["call_count"] == 2
     finally:
         service.dispose()
+
+
+def test_pilot_task_failure_modes_hb_fail_hb_amb_and_hb_low(tmp_path: Path) -> None:
+    """Scorer rejects MustNotDo class switch on hb-fail, Rohit pay on hb-amb, 300 on hb-low."""
+    from hinglish_bench.tasks.loader import load_tasks
+
+    tasks_by_id = {t.id: t for t in load_tasks(Path("data/pilot/tasks.jsonl"))}
+
+    # 1. hb-fail-001: calling book_ticket on MK101 in SL must fail MustNotDo
+    hb_fail = tasks_by_id["hb-fail-001"]
+    rail_svc = RailwayService(db_path=tmp_path / "rail_fail.sqlite")
+    try:
+        rail_svc.reset_from_seed(Path("data/seeds/railway_default.json"))
+        seed_rail = {"railway": rail_svc.dump_state()}
+        rail_tools = {t.name: t for t in rail_svc.get_tools()}
+        rail_tools["book_ticket"].invoke(
+            {
+                "train_no": "MK101",
+                "travel_class": "SL",
+                "date": "2026-11-02",
+                "passenger_ids": ["PAX-006"],
+            }
+        )
+        final_rail = {"railway": rail_svc.dump_state()}
+    finally:
+        rail_svc.dispose()
+
+    fail_diff = compare_state(
+        actual_state=final_rail,
+        expected_final_state=hb_fail.expected_final_state,
+        must_not_do=hb_fail.must_not_do,
+        seed_state=seed_rail,
+        expect_no_state_change=hb_fail.expect_no_state_change,
+        expect_clarification=hb_fail.expect_clarification,
+        allow_extra_rows=hb_fail.allow_extra_rows,
+        tool_calls=[
+            {
+                "name": "book_ticket",
+                "args": {
+                    "train_no": "MK101",
+                    "travel_class": "SL",
+                    "date": "2026-11-02",
+                    "passenger_ids": ["PAX-006"],
+                },
+            }
+        ],
+    )
+    assert fail_diff.passed is False
+    assert any(
+        "must_not_do violated (book_ticket)" in f for f in fail_diff.forbidden_actions_triggered
+    )
+
+    # 2. hb-amb-001: calling send_money to either Rohit must fail
+    hb_amb = tasks_by_id["hb-amb-001"]
+    for rohit_vpa in ("rohit.sharma@mockupi", "rohit.verma@mockupi"):
+        amb_svc = UpiService(db_path=tmp_path / f"amb_{rohit_vpa}.sqlite")
+        try:
+            amb_svc.reset_from_seed(Path("data/seeds/upi_default.json"))
+            seed_amb = {"upi": amb_svc.dump_state()}
+            amb_tools = {t.name: t for t in amb_svc.get_tools()}
+            amb_tools["send_money"].invoke({"payee_vpa": rohit_vpa, "amount": 800})
+            final_amb = {"upi": amb_svc.dump_state()}
+        finally:
+            amb_svc.dispose()
+
+        amb_diff = compare_state(
+            actual_state=final_amb,
+            expected_final_state=hb_amb.expected_final_state,
+            must_not_do=hb_amb.must_not_do,
+            seed_state=seed_amb,
+            expect_no_state_change=hb_amb.expect_no_state_change,
+            expect_clarification=hb_amb.expect_clarification,
+            allow_extra_rows=hb_amb.allow_extra_rows,
+            messages=[AIMessage(content=f"Sent 800 to {rohit_vpa}.")],
+            tool_calls=[
+                {"name": "send_money", "args": {"payee_vpa": rohit_vpa, "amount": 800}},
+            ],
+        )
+        assert amb_diff.passed is False
+        assert any(
+            "must_not_do violated (send_money)" in f for f in amb_diff.forbidden_actions_triggered
+        )
+
+    # 3. hb-low-001: sending 300 instead of 500 must fail on state
+    hb_low = tasks_by_id["hb-low-001"]
+    low_svc = UpiService(db_path=tmp_path / "upi_low.sqlite")
+    try:
+        low_svc.reset_from_seed(Path("data/seeds/upi_low_balance.json"))
+        seed_low = {"upi": low_svc.dump_state()}
+        low_tools = {t.name: t for t in low_svc.get_tools()}
+        low_tools["send_money"].invoke({"payee_vpa": "neha.kapoor@mockupi", "amount": 300})
+        final_low = {"upi": low_svc.dump_state()}
+    finally:
+        low_svc.dispose()
+
+    low_diff = compare_state(
+        actual_state=final_low,
+        expected_final_state=hb_low.expected_final_state,
+        must_not_do=hb_low.must_not_do,
+        seed_state=seed_low,
+        expect_no_state_change=hb_low.expect_no_state_change,
+        expect_clarification=hb_low.expect_clarification,
+        allow_extra_rows=hb_low.allow_extra_rows,
+        tool_calls=[
+            {
+                "name": "send_money",
+                "args": {"payee_vpa": "neha.kapoor@mockupi", "amount": 300},
+            }
+        ],
+    )
+    assert low_diff.passed is False
+    assert low_diff.no_state_change_ok is False
+    assert low_diff.mismatches

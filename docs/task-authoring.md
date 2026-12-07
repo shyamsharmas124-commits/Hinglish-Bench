@@ -7,8 +7,8 @@ This guide explains how to author pilot tasks in [data/pilot/tasks.jsonl](../dat
 Before writing any task, check [docs/seeds.md](seeds.md) for exact IDs, balances, fares, and availability:
 
 - **Frozen clock:** `2026-11-01T10:00:00+05:30` (**Sunday**, `Asia/Kolkata` IST). Relative dates such as "aaj" (`2026-11-01`), "kal" (`2026-11-02`), and "parso" (`2026-11-03`) resolve from this timestamp.
-- **UPI seeds (`upi_default`, `upi_low_balance`):** Active account `aarav.mehta@mockupi` (₹12,000 in `upi_default`, ₹300 in `upi_low_balance`), 6 saved payees (including two Rohits: `rohit.sharma@mockupi` and `rohit.verma@mockupi`), and 10 past transactions (`TXN-001`..`TXN-010`).
-- **Railway seed (`railway_default`):** 6 fictional stations (`MKDL`, `MKJP`, `MKBM`, `MKBL`, `MKHY`, `MKCC`), 8 trains (`MK101`..`MK104`, `MK201`..`MK204`) across 2 routes (`R1`, `R2`) for `+0` through `+4` days (`2026-11-01`..`2026-11-05`), classes `SL`/`3A`/`2A`, 4 saved passengers (`PAX-001`..`PAX-004`), and 2 existing bookings (`PNR0000001`, `PNR0000002`). Notably, `MK101` `3A` is `SOLD_OUT` on `2026-11-02` and `MK202` is `WL` across all classes on `2026-11-03`.
+- **UPI seeds (`upi_default`, `upi_low_balance`):** Active account `aarav.mehta@mockupi` (₹12,000 in `upi_default`, ₹300 in `upi_low_balance`), 8 saved payees (including two Rohits: `rohit.sharma@mockupi` and `rohit.verma@mockupi`), and 10 past transactions (`TXN-001`..`TXN-010`).
+- **Railway seed (`railway_default`):** 6 fictional stations (`MKDL`, `MKJP`, `MKBM`, `MKBL`, `MKHY`, `MKCC`), 8 trains (`MK101`..`MK104`, `MK201`..`MK204`) across 2 routes (`R1`, `R2`) for `+0` through `+4` days (`2026-11-01`..`2026-11-05`), classes `SL`/`3A`/`2A`, 6 saved passengers (`PAX-001`..`PAX-006`), and 2 existing bookings (`PNR0000001`, `PNR0000002`). Notably, `MK101` `3A` is `SOLD_OUT` on `2026-11-02` and `MK202` is `WL` across all classes on `2026-11-03`.
 
 ---
 

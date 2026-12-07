@@ -20,6 +20,8 @@ All seeds pin the frozen clock to **`2026-11-01T10:00:00+05:30`** (Sunday, `Asia
 | Raju Chai Corner | `chai.corner@mockupi` | Chai |
 | Metro Mart Kirana | `metro.mart@mockupi` | Kirana |
 | Ananya Iyer | `ananya.iyer@mockupi` | Ananya |
+| Kabir Singh | `kabir.singh@mockupi` | Kabir |
+| Neha Kapoor | `neha.kapoor@mockupi` | Neha |
 
 ### Past Transactions (`upi_default.json` & `upi_low_balance.json`)
 
@@ -44,14 +46,14 @@ All seeds pin the frozen clock to **`2026-11-01T10:00:00+05:30`** (Sunday, `Asia
 
 | Code | Station Name | City |
 |---|---|---|
-| `MKDL` | Mock Delhi Junction | Mock Delhi |
-| `MKJP` | Mock Jaipur Central | Mock Jaipur |
-| `MKBM` | Mock Mumbai Terminal | Mock Mumbai |
-| `MKBL` | Mock Bengaluru City | Mock Bengaluru |
-| `MKHY` | Mock Hyderabad Hub | Mock Hyderabad |
-| `MKCC` | Mock Kolkata Terminus | Mock Kolkata |
+| `MKDL` | Delhi Junction | Delhi |
+| `MKJP` | Jaipur Central | Jaipur |
+| `MKBM` | Mumbai Terminal | Mumbai |
+| `MKBL` | Bengaluru City | Bengaluru |
+| `MKHY` | Hyderabad Hub | Hyderabad |
+| `MKCC` | Kolkata Terminus | Kolkata |
 
-### Saved Passengers (4 passengers)
+### Saved Passengers (6 passengers)
 
 | Passenger ID | Name | Age | Gender |
 |---|---|---|---|
@@ -59,6 +61,8 @@ All seeds pin the frozen clock to **`2026-11-01T10:00:00+05:30`** (Sunday, `Asia
 | `PAX-002` | Neha Mehta | 27 | F |
 | `PAX-003` | Ramesh Mehta | 58 | M |
 | `PAX-004` | Sunita Mehta | 54 | F |
+| `PAX-005` | Ananya Iyer | 26 | F |
+| `PAX-006` | Vikram Rao | 31 | M |
 
 ### Trains, Fares & Availability (+0 through +4 days from `2026-11-01`)
 

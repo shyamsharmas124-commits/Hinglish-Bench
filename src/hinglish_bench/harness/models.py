@@ -27,12 +27,35 @@ MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
 }
 
 
+NVIDIA_COST_NOTE = "free tier credits"
+
+
+def parse_model_spec(model_name: str) -> tuple[str, str]:
+    """Parse `<provider>:<slug>`, `<provider>/<model>`, or bare model name."""
+    if model_name.lower().startswith("nvidia:"):
+        provider, model_id = model_name.split(":", 1)
+        return provider.lower(), model_id
+    if "/" in model_name:
+        provider, model_id = model_name.split("/", 1)
+        return provider.lower(), model_id
+    return _infer_provider(model_name), model_name
+
+
+def cost_note_for_model(model_name: str) -> str | None:
+    """Return an optional pricing note for `model_name` (e.g. NVIDIA free tier credits)."""
+    if model_name.lower().startswith("nvidia:"):
+        return NVIDIA_COST_NOTE
+    return None
+
+
 def estimate_cost_usd(
     model_name: str,
     input_tokens: int,
     output_tokens: int,
 ) -> tuple[float | None, bool]:
-    """Return `(cost_usd, cost_known)`; logs a warning and returns `(None, False)` if unknown."""
+    """Return `(cost_usd, cost_known)`; NVIDIA free tier returns `(0.0, False)`."""
+    if model_name.lower().startswith("nvidia:"):
+        return 0.0, False
     normalized = model_name.split("/", 1)[-1].lower()
     rates = MODEL_PRICING_USD_PER_1M.get(normalized)
     if rates is None:
@@ -192,14 +215,10 @@ def create_chat_model(
     """Create a temperature-0 LangChain chat model with explicit timeout and no hidden retries."""
     cfg = config or BenchmarkConfig.from_env()
 
-    if "/" in model_name:
-        provider, model_id = model_name.split("/", 1)
-    else:
-        provider, model_id = _infer_provider(model_name), model_name
-
-    provider_norm = provider.lower()
+    provider_norm, model_id = parse_model_spec(model_name)
     temperature = cfg.temperature if include_temperature else None
     request_timeout = cfg.timeout_for_model(model_name)
+    extra_body = cfg.extra_params_for_model(model_name) or None
 
     if provider_norm == "anthropic":
         if not cfg.anthropic_api_key:
@@ -221,6 +240,7 @@ def create_chat_model(
             request_timeout=request_timeout,
             max_retries=0,
             api_key=SecretStr(cfg.openai_api_key),
+            extra_body=extra_body,
         )
 
     if provider_norm == "google":
@@ -244,9 +264,23 @@ def create_chat_model(
             max_retries=0,
             api_key=SecretStr(cfg.openrouter_api_key),
             base_url=cfg.openrouter_base_url,
+            extra_body=extra_body,
         )
 
-    raise ValueError(f"Unsupported model provider '{provider}' for model '{model_name}'")
+    if provider_norm == "nvidia":
+        if not cfg.nvidia_api_key:
+            raise ValueError("NVIDIA_API_KEY is not set in environment or .env")
+        return ChatOpenAI(
+            model=model_id,
+            temperature=temperature,
+            request_timeout=request_timeout,
+            max_retries=0,
+            api_key=SecretStr(cfg.nvidia_api_key),
+            base_url=cfg.nvidia_base_url,
+            extra_body=extra_body,
+        )
+
+    raise ValueError(f"Unsupported model provider '{provider_norm}' for model '{model_name}'")
 
 
 def _infer_provider(model_name: str) -> str:
@@ -259,5 +293,5 @@ def _infer_provider(model_name: str) -> str:
         return "google"
     raise ValueError(
         f"Cannot infer provider from model '{model_name}'. "
-        "Prefix with 'anthropic/', 'openai/', 'google/', or 'openrouter/'."
+        "Prefix with 'anthropic/', 'openai/', 'google/', 'openrouter/', or 'nvidia:'."
     )

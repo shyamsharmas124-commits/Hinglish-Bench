@@ -166,12 +166,16 @@ def test_validate_tasks_skips_tmpl_ids_in_pilot_tasks_jsonl(tmp_path: Path) -> N
     pilot_dir.mkdir(parents=True)
     pilot_tasks_path = pilot_dir / "tasks.jsonl"
 
-    real_lines = Path("data/pilot/tasks.jsonl").read_text(encoding="utf-8").splitlines()
+    real_lines = [
+        line
+        for line in Path("data/pilot/tasks.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     tmpl_lines = Path("data/pilot/templates.jsonl").read_text(encoding="utf-8").splitlines()
     pilot_tasks_path.write_text("\n".join([*real_lines, tmpl_lines[0]]) + "\n", encoding="utf-8")
 
     runner = CliRunner()
     res = runner.invoke(app, ["validate-tasks", str(pilot_tasks_path), "--replay-gold"])
     assert res.exit_code == 0, res.output
-    assert "Validated 1 tasks" in res.output
+    assert f"Validated {len(real_lines)} tasks" in res.output
     assert "tmpl-simple-001" not in res.output

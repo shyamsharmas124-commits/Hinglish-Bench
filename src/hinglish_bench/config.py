@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 DEFAULT_MODEL_TIMEOUTS: dict[str, float] = {}
+DEFAULT_MODEL_EXTRA_PARAMS: dict[str, dict[str, Any]] = {
+    "nvidia/nemotron-3.5-bolt-e4b": {"chat_template_kwargs": {"enable_thinking": False}},
+}
 
 
 class BenchmarkConfig(BaseModel):
@@ -22,6 +27,10 @@ class BenchmarkConfig(BaseModel):
     model_timeouts: dict[str, float] = Field(
         default_factory=lambda: dict(DEFAULT_MODEL_TIMEOUTS),
     )
+    model_extra_params: dict[str, dict[str, Any]] = Field(
+        default_factory=lambda: copy.deepcopy(DEFAULT_MODEL_EXTRA_PARAMS),
+    )
+    max_requests_per_minute: float = Field(default=30.0, ge=0.0)
     max_retries: int = Field(default=2, ge=0)
     retry_base_wait_seconds: float = Field(default=1.0, ge=0.0)
     rate_limit_max_retries: int = Field(default=5, ge=0)
@@ -33,15 +42,34 @@ class BenchmarkConfig(BaseModel):
     google_api_key: str | None = None
     openrouter_api_key: str | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    nvidia_api_key: str | None = None
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
 
     def timeout_for_model(self, model_name: str) -> float:
         """Return per-model timeout override if configured, else `request_timeout_seconds`."""
         if model_name in self.model_timeouts:
             return self.model_timeouts[model_name]
-        bare_id = model_name.split("/", 1)[-1]
+        bare_id = (
+            model_name.split(":", 1)[1]
+            if model_name.lower().startswith("nvidia:")
+            else model_name.split("/", 1)[-1]
+        )
         if bare_id in self.model_timeouts:
             return self.model_timeouts[bare_id]
         return self.request_timeout_seconds
+
+    def extra_params_for_model(self, model_name: str) -> dict[str, Any]:
+        """Return per-model extra request params (`extra_body`), or `{}` if unconfigured."""
+        if model_name in self.model_extra_params:
+            return copy.deepcopy(self.model_extra_params[model_name])
+        bare_id = (
+            model_name.split(":", 1)[1]
+            if model_name.lower().startswith("nvidia:")
+            else model_name.split("/", 1)[-1]
+        )
+        if bare_id in self.model_extra_params:
+            return copy.deepcopy(self.model_extra_params[bare_id])
+        return {}
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> BenchmarkConfig:
@@ -52,6 +80,7 @@ class BenchmarkConfig(BaseModel):
         budget_raw = os.getenv("HINGLISH_BENCH_BUDGET_CAP_USD", "5.0")
         max_steps_raw = os.getenv("HINGLISH_BENCH_MAX_STEPS", "15")
         timeout_raw = os.getenv("HINGLISH_BENCH_REQUEST_TIMEOUT_SECONDS", "60.0")
+        rpm_raw = os.getenv("HINGLISH_BENCH_MAX_REQUESTS_PER_MINUTE", "30.0")
         max_retries_raw = os.getenv("HINGLISH_BENCH_MAX_RETRIES", "2")
         rate_limit_retries_raw = os.getenv("HINGLISH_BENCH_RATE_LIMIT_MAX_RETRIES", "5")
         rate_limit_base_raw = os.getenv("HINGLISH_BENCH_RATE_LIMIT_BASE_WAIT_SECONDS", "5.0")
@@ -63,11 +92,21 @@ class BenchmarkConfig(BaseModel):
             parsed_timeouts = json.loads(model_timeouts_raw)
             if isinstance(parsed_timeouts, dict):
                 model_timeouts.update({str(k): float(v) for k, v in parsed_timeouts.items()})
+        model_extra_raw = os.getenv("HINGLISH_BENCH_MODEL_EXTRA_PARAMS", "")
+        model_extra_params = copy.deepcopy(DEFAULT_MODEL_EXTRA_PARAMS)
+        if model_extra_raw.strip():
+            parsed_extra = json.loads(model_extra_raw)
+            if isinstance(parsed_extra, dict):
+                for key, val in parsed_extra.items():
+                    if isinstance(val, dict):
+                        model_extra_params[str(key)] = val
         return cls(
             max_steps=int(max_steps_raw),
             budget_cap_usd=float(budget_raw),
             request_timeout_seconds=float(timeout_raw),
             model_timeouts=model_timeouts,
+            model_extra_params=model_extra_params,
+            max_requests_per_minute=float(rpm_raw),
             max_retries=int(max_retries_raw),
             rate_limit_max_retries=int(rate_limit_retries_raw),
             rate_limit_base_wait_seconds=float(rate_limit_base_raw),
@@ -78,4 +117,9 @@ class BenchmarkConfig(BaseModel):
             google_api_key=os.getenv("GOOGLE_API_KEY") or None,
             openrouter_api_key=os.getenv("OPENROUTER_API_KEY") or None,
             openrouter_base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+            nvidia_api_key=os.getenv("NVIDIA_API_KEY") or None,
+            nvidia_base_url=os.getenv(
+                "NVIDIA_BASE_URL",
+                "https://integrate.api.nvidia.com/v1",
+            ),
         )

@@ -198,8 +198,9 @@ def score_trajectory_dir(
     aborted_runs: list[ScoredRun] = []
     agg_inputs: list[tuple[str, str, bool]] = []
     fingerprint_warnings: list[str] = []
-    fp_cache: dict[str, str | None] = {}
-    default_temperature = BenchmarkConfig().temperature
+    fp_cache: dict[tuple[str, str], str | None] = {}
+    default_cfg = BenchmarkConfig()
+    default_temperature = default_cfg.temperature
 
     for traj_path in traj_files:
         state_path = traj_path.with_suffix(".state.json")
@@ -210,16 +211,18 @@ def score_trajectory_dir(
         for record in load_trajectory(traj_path):
             task = tasks_by_id.get(record.task_id)
             if task is not None:
-                if task.id not in fp_cache:
+                cache_key = (task.id, record.model_id)
+                if cache_key not in fp_cache:
                     try:
-                        fp_cache[task.id] = compute_run_fingerprint(
+                        fp_cache[cache_key] = compute_run_fingerprint(
                             task,
                             seeds_dir=seeds_dir,
                             temperature=default_temperature,
+                            model_params=default_cfg.extra_params_for_model(record.model_id),
                         )
                     except FileNotFoundError:
-                        fp_cache[task.id] = None
-                current_fp = fp_cache[task.id]
+                        fp_cache[cache_key] = None
+                current_fp = fp_cache[cache_key]
                 if current_fp is not None and record.run_fingerprint != current_fp:
                     stored_short = record.run_fingerprint[:12] if record.run_fingerprint else "none"
                     fingerprint_warnings.append(

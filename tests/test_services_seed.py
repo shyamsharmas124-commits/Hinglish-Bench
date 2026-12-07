@@ -53,10 +53,12 @@ def test_upi_seeds_contents(tmp_path: Path) -> None:
         default_tables = upi_default.dump_state()["tables"]
         assert default_tables["upi_accounts"][0]["balance_paise"] == 1_200_000
         payees = default_tables["upi_payees"]
-        assert len(payees) == 6
+        assert len(payees) == 8
         rohits = [p for p in payees if p["name"].startswith("Rohit ")]
         assert len(rohits) == 2
         assert len({p["vpa"] for p in rohits}) == 2
+        assert len([p for p in payees if "Kabir" in p["name"] or "Kabir" in p["nickname"]]) == 1
+        assert len([p for p in payees if "Neha" in p["name"] or "Neha" in p["nickname"]]) == 1
         assert len(default_tables["upi_transactions"]) == 10
 
         upi_low.reset_from_seed(Path("data/seeds/upi_low_balance.json"))
@@ -75,7 +77,9 @@ def test_railway_seed_contents(tmp_path: Path) -> None:
         tables = railway.dump_state()["tables"]
 
         assert len(tables["railway_stations"]) == 6
-        assert len(tables["railway_passengers"]) == 4
+        assert all("Mock" not in s["station_name"] for s in tables["railway_stations"])
+        assert all("Mock" not in s["city"] for s in tables["railway_stations"])
+        assert len(tables["railway_passengers"]) == 6
 
         trains = tables["railway_trains"]
         train_numbers = {t["train_number"] for t in trains}

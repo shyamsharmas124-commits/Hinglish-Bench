@@ -118,7 +118,7 @@ def test_railway_read_tools_success_errors_and_no_db_writes(tmp_path: Path) -> N
         # list_passengers success
         pax = tools["list_passengers"].invoke({})
         assert isinstance(pax, ListPassengersResult)
-        assert len(pax.passengers) == 4
+        assert len(pax.passengers) == 6
 
         assert service.dump_state() == seed_state
     finally:

@@ -77,11 +77,12 @@ def compute_run_fingerprint(
     *,
     seeds_dir: Path = DEFAULT_SEEDS_DIR,
     temperature: float | None = 0.0,
+    model_params: dict[str, Any] | None = None,
     tools: Sequence[BaseTool] | None = None,
     system_prompt_template: str = SYSTEM_PROMPT_TEMPLATE,
     package_version: str = __version__,
 ) -> str:
-    """Return SHA-256 hex digest of task, prompt template, tool schemas, seeds, temp, version."""
+    """Return SHA-256 hex digest of task, prompt, tool schemas, seeds, temp, params, version."""
     active_tools = list(tools) if tools is not None else tools_for_services(task.services)
     seed_contents = {
         service_name: resolve_seed_path(service_name, task.seed_state_id, seeds_dir).read_text(
@@ -90,6 +91,7 @@ def compute_run_fingerprint(
         for service_name in task.services
     }
     payload = {
+        "model_params": model_params or {},
         "package_version": package_version,
         "seed_files": seed_contents,
         "system_prompt_template": system_prompt_template,

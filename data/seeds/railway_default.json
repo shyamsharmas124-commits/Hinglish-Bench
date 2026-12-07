@@ -4,33 +4,33 @@
   "stations": [
     {
       "station_code": "MKDL",
-      "station_name": "Mock Delhi Junction",
-      "city": "Mock Delhi"
+      "station_name": "Delhi Junction",
+      "city": "Delhi"
     },
     {
       "station_code": "MKJP",
-      "station_name": "Mock Jaipur Central",
-      "city": "Mock Jaipur"
+      "station_name": "Jaipur Central",
+      "city": "Jaipur"
     },
     {
       "station_code": "MKBM",
-      "station_name": "Mock Mumbai Terminal",
-      "city": "Mock Mumbai"
+      "station_name": "Mumbai Terminal",
+      "city": "Mumbai"
     },
     {
       "station_code": "MKBL",
-      "station_name": "Mock Bengaluru City",
-      "city": "Mock Bengaluru"
+      "station_name": "Bengaluru City",
+      "city": "Bengaluru"
     },
     {
       "station_code": "MKHY",
-      "station_name": "Mock Hyderabad Hub",
-      "city": "Mock Hyderabad"
+      "station_name": "Hyderabad Hub",
+      "city": "Hyderabad"
     },
     {
       "station_code": "MKCC",
-      "station_name": "Mock Kolkata Terminus",
-      "city": "Mock Kolkata"
+      "station_name": "Kolkata Terminus",
+      "city": "Kolkata"
     }
   ],
   "passengers": [
@@ -57,6 +57,18 @@
       "name": "Sunita Mehta",
       "age": 54,
       "gender": "F"
+    },
+    {
+      "passenger_id": "PAX-005",
+      "name": "Ananya Iyer",
+      "age": 26,
+      "gender": "F"
+    },
+    {
+      "passenger_id": "PAX-006",
+      "name": "Vikram Rao",
+      "age": 31,
+      "gender": "M"
     }
   ],
   "trains": [

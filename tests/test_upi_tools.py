@@ -40,7 +40,7 @@ def test_upi_read_tools_do_not_mutate_seed_state(tmp_path: Path) -> None:
 
         payees = tools["list_payees"].invoke({})
         assert isinstance(payees, ListPayeesResult)
-        assert len(payees.payees) == 6
+        assert len(payees.payees) == 8
 
         txs_all = tools["get_transactions"].invoke({"limit": 5})
         assert isinstance(txs_all, GetTransactionsResult)

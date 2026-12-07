@@ -64,6 +64,48 @@ class AgentState(BaseModel):
     terminated_reason: str | None = None
 
 
+class RequestPacer:
+    """Spaces outbound model invocations to stay under `max_requests_per_minute` (RPM)."""
+
+    def __init__(
+        self,
+        max_requests_per_minute: float = 30.0,
+        *,
+        clock_fn: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> None:
+        self.max_requests_per_minute = max_requests_per_minute
+        self._clock_fn = clock_fn
+        self._sleep_fn = sleep_fn
+        self._last_request_at: float | None = None
+        self.request_count = 0
+        self.total_slept_seconds = 0.0
+
+    @property
+    def min_interval_seconds(self) -> float:
+        """Return minimum delay in seconds between requests (0 when pacing is disabled)."""
+        if self.max_requests_per_minute <= 0:
+            return 0.0
+        return 60.0 / self.max_requests_per_minute
+
+    def acquire(self) -> float:
+        """Wait as needed before issuing a model call; returns seconds slept."""
+        clock = self._clock_fn or time.monotonic
+        sleep = self._sleep_fn or time.sleep
+        slept = 0.0
+        interval = self.min_interval_seconds
+        if interval > 0 and self._last_request_at is not None:
+            now = clock()
+            remaining = interval - (now - self._last_request_at)
+            if remaining > 0:
+                sleep(remaining)
+                slept = remaining
+                self.total_slept_seconds += remaining
+        self._last_request_at = clock()
+        self.request_count += 1
+        return slept
+
+
 def build_agent_graph(
     model: BaseChatModel,
     tools: Sequence[BaseTool],
@@ -74,13 +116,20 @@ def build_agent_graph(
     rate_limit_max_retries: int = 5,
     rate_limit_base_wait_seconds: float = 5.0,
     rate_limit_max_wait_seconds: float = 60.0,
+    max_requests_per_minute: float = 30.0,
+    pacer: RequestPacer | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> CompiledStateGraph[AgentState, Any, AgentState, AgentState]:
-    """Build an explicit agent-tool loop graph with step limits and explicit retries."""
+    """Build an explicit agent-tool loop graph with step limits, pacing, and explicit retries."""
     tool_list = list(tools)
     tool_map = {tool.name: tool for tool in tool_list}
     active_bound = model.bind_tools(tool_list) if tool_list else model
     system_prompt = build_system_prompt(clock or FrozenClock(DEFAULT_FROZEN_TIME_ISO))
+    active_pacer = (
+        pacer
+        if pacer is not None
+        else RequestPacer(max_requests_per_minute=max_requests_per_minute)
+    )
 
     def agent_node(state: AgentState) -> dict[str, Any]:
         nonlocal active_bound
@@ -106,6 +155,7 @@ def build_agent_graph(
         last_error: BaseException | None = None
 
         while True:
+            active_pacer.acquire()
             t0 = time.perf_counter()
             try:
                 response = active_bound.invoke(call_messages)

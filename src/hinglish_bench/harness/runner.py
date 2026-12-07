@@ -15,8 +15,9 @@ from pydantic import BaseModel
 
 from hinglish_bench.config import BenchmarkConfig
 from hinglish_bench.harness.fingerprint import compute_run_fingerprint, resolve_seed_path
-from hinglish_bench.harness.graph import AgentState, build_agent_graph
+from hinglish_bench.harness.graph import AgentState, RequestPacer, build_agent_graph
 from hinglish_bench.harness.models import (
+    cost_note_for_model,
     create_chat_model,
     estimate_cost_usd,
     is_temperature_rejection,
@@ -140,6 +141,7 @@ def run_benchmark(
     model_factory: ModelFactory | None = None,
     status_callback: Callable[[str], None] | None = None,
     skip_existing: bool = False,
+    pacer: RequestPacer | None = None,
 ) -> list[Path]:
     """Run all tasks in `task_file` and write one trajectory JSONL + state dump per run."""
     if runs < 1:
@@ -165,6 +167,13 @@ def run_benchmark(
     consecutive_errors = 0
     circuit_broken = False
     emit = status_callback or print
+    model_params = cfg.extra_params_for_model(model_name)
+    cost_note = cost_note_for_model(model_name)
+    active_pacer = (
+        pacer
+        if pacer is not None
+        else RequestPacer(max_requests_per_minute=cfg.max_requests_per_minute)
+    )
 
     for task in tasks:
         utterance = task.utterance_hinglish_roman if lang == "hinglish" else task.utterance_english
@@ -172,6 +181,7 @@ def run_benchmark(
             task,
             seeds_dir=seeds_dir,
             temperature=cfg.temperature,
+            model_params=model_params,
         )
         for run_index in range(runs):
             stem = f"{safe_model}__{task.id}__{lang}__run{run_index}"
@@ -208,6 +218,8 @@ def run_benchmark(
                     messages=[_serialize_message(HumanMessage(content=utterance))],
                     cost_usd=aborted_cost,
                     cost_known=cost_known,
+                    cost_note=cost_note,
+                    model_params=model_params,
                     temperature_applied=initial_temp_applied,
                     terminated_reason="circuit_breaker",
                 )
@@ -242,6 +254,8 @@ def run_benchmark(
                         rate_limit_max_retries=cfg.rate_limit_max_retries,
                         rate_limit_base_wait_seconds=cfg.rate_limit_base_wait_seconds,
                         rate_limit_max_wait_seconds=cfg.rate_limit_max_wait_seconds,
+                        max_requests_per_minute=cfg.max_requests_per_minute,
+                        pacer=active_pacer,
                     )
 
                     start = time.perf_counter()
@@ -299,6 +313,8 @@ def run_benchmark(
                 wait_seconds=round(wait_seconds, 4),
                 cost_usd=cost_usd,
                 cost_known=cost_known,
+                cost_note=cost_note,
+                model_params=model_params,
                 temperature_applied=temp_applied,
                 terminated_reason=final_graph_state.get("terminated_reason"),
             )

@@ -20,11 +20,14 @@ from typer.testing import CliRunner
 from hinglish_bench.cli import app
 from hinglish_bench.config import BenchmarkConfig
 from hinglish_bench.harness.fingerprint import compute_run_fingerprint
-from hinglish_bench.harness.graph import AgentState, build_agent_graph
+from hinglish_bench.harness.graph import AgentState, RequestPacer, build_agent_graph
 from hinglish_bench.harness.models import (
+    cost_note_for_model,
     create_chat_model,
+    estimate_cost_usd,
     is_quota_exhausted,
     is_retryable_provider_error,
+    parse_model_spec,
 )
 from hinglish_bench.harness.runner import run_benchmark
 from hinglish_bench.harness.trajectory import (
@@ -243,7 +246,7 @@ def test_e2e_scripted_upi_and_railway_tasks_pass(
             runs=1,
             lang="hinglish",
             output_dir=upi_dir,
-            config=BenchmarkConfig(max_steps=10),
+            config=BenchmarkConfig(max_steps=10, max_requests_per_minute=0),
             model_factory=lambda *_: upi_model,
         )
     assert len(upi_paths) == 1
@@ -262,7 +265,7 @@ def test_e2e_scripted_upi_and_railway_tasks_pass(
         runs=1,
         lang="english",
         output_dir=rail_dir,
-        config=BenchmarkConfig(max_steps=10),
+        config=BenchmarkConfig(max_steps=10, max_requests_per_minute=0),
         model_factory=lambda *_: rail_model,
     )
     assert len(rail_paths) == 1
@@ -414,6 +417,7 @@ def test_e2e_temperature_rejection_retries_once_without_temperature(tmp_path: Pa
         runs=1,
         lang="hinglish",
         output_dir=out_dir,
+        config=BenchmarkConfig(max_requests_per_minute=0),
         model_factory=lambda *_: model,
     )
     traj = load_trajectory(paths[0])[0]
@@ -444,6 +448,7 @@ def test_transient_retry_records_backoff_and_per_call_timing(tmp_path: Path) -> 
             max_steps=5,
             max_retries=2,
             retry_base_wait_seconds=1.5,
+            max_requests_per_minute=0,
             sleep_fn=slept.append,
         )
         state = graph.invoke(
@@ -640,6 +645,7 @@ def test_circuit_breaker_aborts_remaining_runs_and_resets_on_success(
 
     fail_model = CountingFailModel()
     monkeypatch.setenv("HINGLISH_BENCH_MAX_RETRIES", "0")
+    monkeypatch.setenv("HINGLISH_BENCH_MAX_REQUESTS_PER_MINUTE", "0")
     monkeypatch.setattr("hinglish_bench.harness.runner.create_chat_model", lambda *_: fail_model)
 
     runner = CliRunner()
@@ -968,6 +974,7 @@ def test_run_skip_existing_skips_ok_and_reruns_error_and_aborted(
             return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
     model = CountingOkModel(responses=[AIMessage(content="Balance is 12000.")] * 3)
+    monkeypatch.setenv("HINGLISH_BENCH_MAX_REQUESTS_PER_MINUTE", "0")
     monkeypatch.setattr("hinglish_bench.harness.runner.create_chat_model", lambda *_: model)
 
     cli_runner = CliRunner()
@@ -1212,6 +1219,7 @@ def test_rate_limit_429_backoff_cap_retry_after_and_aborted_circuit_breaker(
             tools=service.get_tools(),
             clock=service.clock,
             max_steps=5,
+            max_requests_per_minute=0,
             sleep_fn=slept_exhaust.append,
         )
         res_exhaust = graph_exhaust.invoke(
@@ -1237,6 +1245,7 @@ def test_rate_limit_429_backoff_cap_retry_after_and_aborted_circuit_breaker(
             tools=service.get_tools(),
             clock=service.clock,
             max_steps=5,
+            max_requests_per_minute=0,
             sleep_fn=slept_header.append,
         )
         res_header = graph_header.invoke(
@@ -1297,6 +1306,7 @@ def test_rate_limit_429_backoff_cap_retry_after_and_aborted_circuit_breaker(
             rate_limit_max_retries=1,
             rate_limit_base_wait_seconds=0.0,
             circuit_breaker_threshold=2,
+            max_requests_per_minute=0,
         ),
         model_factory=lambda *_: seq_model,
         status_callback=notices.append,
@@ -1405,3 +1415,175 @@ def test_score_prints_status_counts_and_partial_set_aborted_warning(tmp_path: Pa
         "Warning: claude-haiku-5-5 [english] aborted rate 10.0% (2/20) "
         "exceeds 5%; pass@1 is over a partial set." in res.output
     )
+
+
+def test_nvidia_provider_route_slug_extra_body_pricing_and_fingerprint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`nvidia:<slug>` parses first colon, passes extra_body, records params/pricing/fp."""
+    assert parse_model_spec("nvidia:nvidia/nemotron-3.5-bolt-e4b") == (
+        "nvidia",
+        "nvidia/nemotron-3.5-bolt-e4b",
+    )
+    assert parse_model_spec("nvidia:org/model:tag") == ("nvidia", "org/model:tag")
+    assert parse_model_spec("openrouter/google/gemma-4-31b-it:free") == (
+        "openrouter",
+        "google/gemma-4-31b-it:free",
+    )
+
+    with pytest.raises(ValueError, match="NVIDIA_API_KEY"):
+        create_chat_model(
+            "nvidia:nvidia/nemotron-3.5-bolt-e4b",
+            config=BenchmarkConfig(nvidia_api_key=None),
+        )
+
+    nv_cfg = BenchmarkConfig(nvidia_api_key="nv-test-key")
+    client = create_chat_model("nvidia:nvidia/nemotron-3.5-bolt-e4b", config=nv_cfg)
+    assert isinstance(client, ChatOpenAI)
+    assert client.model_name == "nvidia/nemotron-3.5-bolt-e4b"
+    assert client.openai_api_base == "https://integrate.api.nvidia.com/v1"
+    assert client.max_retries == 0
+    assert client.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}
+
+    # Override extra_params and RPM via env
+    monkeypatch.setenv("NVIDIA_API_KEY", "env-nv-key")
+    monkeypatch.setenv("HINGLISH_BENCH_MAX_REQUESTS_PER_MINUTE", "24")
+    monkeypatch.setenv(
+        "HINGLISH_BENCH_MODEL_EXTRA_PARAMS",
+        json.dumps({"nvidia/nemotron-3.5-bolt-e4b": {"chat_template_kwargs": {"k": 1}}}),
+    )
+    env_cfg = BenchmarkConfig.from_env(env_file=tmp_path / "missing.env")
+    assert env_cfg.nvidia_api_key == "env-nv-key"
+    assert env_cfg.max_requests_per_minute == 24.0
+    assert env_cfg.extra_params_for_model("nvidia:nvidia/nemotron-3.5-bolt-e4b") == {
+        "chat_template_kwargs": {"k": 1}
+    }
+
+    assert estimate_cost_usd("nvidia:nvidia/nemotron-3.5-bolt-e4b", 1200, 300) == (0.0, False)
+    assert cost_note_for_model("nvidia:nvidia/nemotron-3.5-bolt-e4b") == "free tier credits"
+
+    task = Task.model_validate(
+        {
+            "id": "e2e-nv-001",
+            "category": "upi_balance",
+            "difficulty": "easy",
+            "services": ["upi"],
+            "utterance_hinglish_roman": "Mera balance check karo abhi.",
+            "utterance_english": "Check my balance right now.",
+            "seed_state_id": "upi_default",
+            "expected_final_state": {},
+            "expect_no_state_change": True,
+            "annotator_id": "ann-01",
+            "reviewer_id": "rev-01",
+        }
+    )
+    fp_no_params = compute_run_fingerprint(task)
+    fp_with_params = compute_run_fingerprint(
+        task,
+        model_params=nv_cfg.extra_params_for_model("nvidia:nvidia/nemotron-3.5-bolt-e4b"),
+    )
+    assert fp_with_params != fp_no_params
+
+    task_file = tmp_path / "nv_tasks.jsonl"
+    _write_tasks(task_file, [task])
+    out_dir = tmp_path / "nv_runs"
+    scripted = ScriptedChatModel(responses=[AIMessage(content="Balance is 12000.")])
+    paths = run_benchmark(
+        task_file=task_file,
+        model_name="nvidia:nvidia/nemotron-3.5-bolt-e4b",
+        runs=1,
+        lang="hinglish",
+        output_dir=out_dir,
+        config=BenchmarkConfig(nvidia_api_key="nv-test-key", max_requests_per_minute=0),
+        model_factory=lambda *_: scripted,
+    )
+    rec = load_trajectory(paths[0])[0]
+    assert rec.cost_usd == 0.0
+    assert rec.cost_known is False
+    assert rec.cost_note == "free tier credits"
+    assert rec.model_params == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert rec.run_fingerprint == fp_with_params
+
+    report = score_trajectory_dir(out_dir, task_file)
+    assert report.fingerprint_warnings == []
+
+
+def test_request_pacer_enforces_max_requests_per_minute(tmp_path: Path) -> None:
+    """Harness spaces requests across steps and runs according to max_requests_per_minute=30."""
+    assert BenchmarkConfig().max_requests_per_minute == 30.0
+
+    fake_now = [100.0]
+    slept: list[float] = []
+
+    def fake_clock() -> float:
+        return fake_now[0]
+
+    def fake_sleep(dt: float) -> None:
+        slept.append(round(dt, 4))
+        fake_now[0] += dt
+
+    pacer = RequestPacer(
+        max_requests_per_minute=BenchmarkConfig().max_requests_per_minute,
+        clock_fn=fake_clock,
+        sleep_fn=fake_sleep,
+    )
+
+    task = Task.model_validate(
+        {
+            "id": "e2e-pace-001",
+            "category": "upi_balance",
+            "difficulty": "easy",
+            "services": ["upi"],
+            "utterance_hinglish_roman": "Mera balance check karo abhi.",
+            "utterance_english": "Check my balance right now.",
+            "seed_state_id": "upi_default",
+            "expected_final_state": {},
+            "expect_no_state_change": True,
+            "annotator_id": "ann-01",
+            "reviewer_id": "rev-01",
+        }
+    )
+    task_file = tmp_path / "pace_tasks.jsonl"
+    _write_tasks(task_file, [task])
+    out_dir = tmp_path / "pace_runs"
+
+    class ClockAdvancingModel(ScriptedChatModel):
+        calls: int = 0
+
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.calls += 1
+            if self.calls == 2:
+                # Simulate a 0.5s network round-trip on the 2nd request
+                fake_now[0] += 0.5
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    # 2 runs x 2 steps (tool call + final response) = 4 model calls total.
+    model = ClockAdvancingModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "get_balance", "args": {}, "id": "c1"}]),
+            AIMessage(content="Balance is 12000."),
+            AIMessage(content="", tool_calls=[{"name": "get_balance", "args": {}, "id": "c2"}]),
+            AIMessage(content="Balance is 12000."),
+        ]
+    )
+    run_benchmark(
+        task_file=task_file,
+        model_name="nvidia:nvidia/nemotron-3.5-bolt-e4b",
+        runs=2,
+        lang="hinglish",
+        output_dir=out_dir,
+        config=BenchmarkConfig(nvidia_api_key="nv-test-key"),
+        model_factory=lambda *_: model,
+        pacer=pacer,
+    )
+    assert model.calls == 4
+    assert pacer.request_count == 4
+    # 30 RPM -> 2.0s spacing: call2 waits 2.0s (model takes 0.5s), call3 1.5s, call4 2.0s.
+    assert slept == [2.0, 1.5, 2.0]
