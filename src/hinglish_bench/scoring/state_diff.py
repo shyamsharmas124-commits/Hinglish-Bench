@@ -9,6 +9,8 @@ from typing import Any, Literal
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from pydantic import BaseModel, Field
 
+from hinglish_bench.config import BenchmarkConfig
+from hinglish_bench.harness.fingerprint import DEFAULT_SEEDS_DIR, compute_run_fingerprint
 from hinglish_bench.harness.trajectory import RunStatus, StateDumpRecord, load_trajectory
 from hinglish_bench.scoring.metrics import aggregate_pass_at_1
 from hinglish_bench.tasks.loader import load_tasks
@@ -72,6 +74,7 @@ class ScoreReport(BaseModel):
     aborted_runs: list[ScoredRun] = Field(default_factory=list)
     pass_at_1_by_model_lang: dict[str, float]
     model_lang_counts: dict[str, tuple[int, int]] = Field(default_factory=dict)
+    fingerprint_warnings: list[str] = Field(default_factory=list)
 
 
 def compare_state(
@@ -166,7 +169,11 @@ def _args_exact_match(
     return True
 
 
-def score_trajectory_dir(trajectories_dir: Path, tasks_file: Path) -> ScoreReport:
+def score_trajectory_dir(
+    trajectories_dir: Path,
+    tasks_file: Path,
+    seeds_dir: Path = DEFAULT_SEEDS_DIR,
+) -> ScoreReport:
     """Score all trajectory `.jsonl` files in `trajectories_dir` against `tasks_file`."""
     if not trajectories_dir.exists():
         raise FileNotFoundError(f"Trajectories directory not found: {trajectories_dir}")
@@ -180,6 +187,9 @@ def score_trajectory_dir(trajectories_dir: Path, tasks_file: Path) -> ScoreRepor
     error_runs: list[ScoredRun] = []
     aborted_runs: list[ScoredRun] = []
     agg_inputs: list[tuple[str, str, bool]] = []
+    fingerprint_warnings: list[str] = []
+    fp_cache: dict[str, str | None] = {}
+    default_temperature = BenchmarkConfig().temperature
 
     for traj_path in traj_files:
         state_path = traj_path.with_suffix(".state.json")
@@ -188,7 +198,27 @@ def score_trajectory_dir(trajectories_dir: Path, tasks_file: Path) -> ScoreRepor
         state_dump = StateDumpRecord.model_validate_json(state_path.read_text(encoding="utf-8"))
 
         for record in load_trajectory(traj_path):
-            if record.status == "aborted":
+            task = tasks_by_id.get(record.task_id)
+            if task is not None:
+                if task.id not in fp_cache:
+                    try:
+                        fp_cache[task.id] = compute_run_fingerprint(
+                            task,
+                            seeds_dir=seeds_dir,
+                            temperature=default_temperature,
+                        )
+                    except FileNotFoundError:
+                        fp_cache[task.id] = None
+                current_fp = fp_cache[task.id]
+                if current_fp is not None and record.run_fingerprint != current_fp:
+                    stored_short = record.run_fingerprint[:12] if record.run_fingerprint else "none"
+                    fingerprint_warnings.append(
+                        f"model={record.model_id} lang={record.lang} task={record.task_id} "
+                        f"run={record.run_index}: run_fingerprint differs from current task file "
+                        f"(stored={stored_short}, current={current_fp[:12]})"
+                    )
+
+            if record.status == "aborted" or record.error_type == "quota_exhausted":
                 aborted_runs.append(
                     ScoredRun(
                         model_id=record.model_id,
@@ -205,7 +235,7 @@ def score_trajectory_dir(trajectories_dir: Path, tasks_file: Path) -> ScoreRepor
                         model_seconds=record.model_seconds,
                         retry_count=record.retry_count,
                         wait_seconds=record.wait_seconds,
-                        reasons=[record.error_message or "aborted: circuit breaker"],
+                        reasons=[record.error_message or record.error_type or "aborted"],
                         trajectory_path=str(traj_path),
                     )
                 )
@@ -234,7 +264,6 @@ def score_trajectory_dir(trajectories_dir: Path, tasks_file: Path) -> ScoreRepor
                 )
                 continue
 
-            task = tasks_by_id.get(record.task_id)
             if task is None:
                 scored_runs.append(
                     ScoredRun(
@@ -314,6 +343,7 @@ def score_trajectory_dir(trajectories_dir: Path, tasks_file: Path) -> ScoreRepor
         aborted_runs=aborted_runs,
         pass_at_1_by_model_lang=pass_by_label,
         model_lang_counts=model_lang_counts,
+        fingerprint_warnings=fingerprint_warnings,
     )
 
 

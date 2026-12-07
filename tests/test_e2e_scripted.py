@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 
 from hinglish_bench.cli import app
 from hinglish_bench.config import BenchmarkConfig
+from hinglish_bench.harness.fingerprint import compute_run_fingerprint
 from hinglish_bench.harness.graph import AgentState, build_agent_graph
 from hinglish_bench.harness.models import (
     create_chat_model,
@@ -26,7 +27,14 @@ from hinglish_bench.harness.models import (
     is_retryable_provider_error,
 )
 from hinglish_bench.harness.runner import run_benchmark
-from hinglish_bench.harness.trajectory import StateDumpRecord, load_trajectory
+from hinglish_bench.harness.trajectory import (
+    RunStatus,
+    StateDumpRecord,
+    TrajectoryRecord,
+    load_trajectory,
+    write_state_dump,
+    write_trajectory,
+)
 from hinglish_bench.scoring.state_diff import score_trajectory_dir
 from hinglish_bench.services.upi.db import UpiService
 from hinglish_bench.tasks.schema import Task
@@ -822,7 +830,7 @@ def test_quota_exhausted_429_no_retry_immediate_breaker_and_excluded_from_error_
     assert rec_ok.status == "ok"
 
     rec_qe = load_trajectory(paths[1])[0]
-    assert rec_qe.status == "error"
+    assert rec_qe.status == "aborted"
     assert rec_qe.error_type == "quota_exhausted"
     assert rec_qe.retry_count == 0
     assert rec_qe.wait_seconds == 0.0
@@ -837,17 +845,309 @@ def test_quota_exhausted_429_no_retry_immediate_breaker_and_excluded_from_error_
 
     report = score_trajectory_dir(out_dir, task_file)
     assert len(report.runs) == 1
-    assert len(report.error_runs) == 1
-    assert len(report.aborted_runs) == 2
-    # Aborted runs excluded from denominator: 1 ok / 2 non-aborted (50% error rate, 100% pass@1).
+    assert len(report.error_runs) == 0
+    assert len(report.aborted_runs) == 3
+    # Aborted runs (quota_exhausted + circuit_breaker) excluded from pass@1 and error rate.
     assert report.pass_at_1_by_model_lang == {"gemini-3.8-flash [english]": 1.0}
-    assert report.model_lang_counts == {"gemini-3.8-flash [english]": (1, 2)}
+    assert report.model_lang_counts == {"gemini-3.8-flash [english]": (1, 1)}
 
     cli_runner = CliRunner()
     res = cli_runner.invoke(app, ["score", str(out_dir), "--task-file", str(task_file)])
     assert res.exit_code == 0, res.output
-    assert "1.000 (1/2 ok)" in res.output
-    assert "error rate 50.0% (1/2) exceeds 10%." in res.output
+    assert "1.000 (1/1 ok)" in res.output
+    assert "exceeds 10%" not in res.output
     assert "error_type=quota_exhausted" in res.output
     assert "Aborted runs (excluded from pass@1 and error rate):" in res.output
     assert "[ABORTED]" in res.output
+
+    # Scorer also treats legacy status='error' + error_type='quota_exhausted' as aborted.
+    legacy_stem = "gemini-3.8-flash__e2e-qe-001__english__run99"
+    write_trajectory(
+        TrajectoryRecord(
+            model_id="gemini-3.8-flash",
+            task_id="e2e-qe-001",
+            lang="english",
+            run_index=99,
+            status="error",
+            error_type="quota_exhausted",
+            error_message="429 RESOURCE_EXHAUSTED",
+        ),
+        out_dir / f"{legacy_stem}.jsonl",
+        overwrite=True,
+    )
+    write_state_dump(
+        StateDumpRecord(
+            model_id="gemini-3.8-flash",
+            task_id="e2e-qe-001",
+            lang="english",
+            run_index=99,
+            seed_state={"upi": {}},
+            final_state={"upi": {}},
+        ),
+        out_dir / f"{legacy_stem}.state.json",
+    )
+    report_legacy = score_trajectory_dir(out_dir, task_file)
+    assert len(report_legacy.error_runs) == 0
+    assert len(report_legacy.aborted_runs) == 4
+    assert any(r.run_index == 99 and r.status == "aborted" for r in report_legacy.aborted_runs)
+
+
+def test_run_skip_existing_skips_ok_and_reruns_error_and_aborted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`run --skip-existing` skips status=ok trajectories and re-runs error/aborted/missing."""
+    task = Task.model_validate(
+        {
+            "id": "e2e-skip-001",
+            "category": "upi_balance",
+            "difficulty": "easy",
+            "services": ["upi"],
+            "utterance_hinglish_roman": "Mera balance check karo abhi.",
+            "utterance_english": "Check my balance right now.",
+            "seed_state_id": "upi_default",
+            "expected_final_state": {},
+            "expect_no_state_change": True,
+            "annotator_id": "ann-01",
+            "reviewer_id": "rev-01",
+        }
+    )
+    task_file = tmp_path / "skip_tasks.jsonl"
+    _write_tasks(task_file, [task])
+    out_dir = tmp_path / "skip_runs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    current_fp = compute_run_fingerprint(task, temperature=BenchmarkConfig().temperature)
+    existing_specs: list[tuple[int, RunStatus, str | None, str | None, float]] = [
+        (0, "ok", None, None, 12.345),
+        (1, "error", "provider_error", "503 unavailable", 1.0),
+        (2, "aborted", "quota_exhausted", "429 RESOURCE_EXHAUSTED", 0.0),
+    ]
+    for idx, status, err_type, err_msg, lat in existing_specs:
+        stem = f"gemini-3.8-flash__e2e-skip-001__hinglish__run{idx}"
+        write_trajectory(
+            TrajectoryRecord(
+                model_id="gemini-3.8-flash",
+                task_id="e2e-skip-001",
+                lang="hinglish",
+                run_index=idx,
+                run_date="2026-01-01T00:00:00+05:30",
+                run_fingerprint=current_fp,
+                status=status,
+                error_type=err_type,
+                error_message=err_msg,
+                latency_seconds=lat,
+            ),
+            out_dir / f"{stem}.jsonl",
+            overwrite=True,
+        )
+        write_state_dump(
+            StateDumpRecord(
+                model_id="gemini-3.8-flash",
+                task_id="e2e-skip-001",
+                lang="hinglish",
+                run_index=idx,
+                seed_state={"upi": {}},
+                final_state={"upi": {}},
+            ),
+            out_dir / f"{stem}.state.json",
+        )
+
+    class CountingOkModel(ScriptedChatModel):
+        calls: int = 0
+
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.calls += 1
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    model = CountingOkModel(responses=[AIMessage(content="Balance is 12000.")] * 3)
+    monkeypatch.setattr("hinglish_bench.harness.runner.create_chat_model", lambda *_: model)
+
+    cli_runner = CliRunner()
+    res = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "--task-file",
+            str(task_file),
+            "--model",
+            "gemini-3.8-flash",
+            "--runs",
+            "4",
+            "--lang",
+            "hinglish",
+            "--output-dir",
+            str(out_dir),
+            "--skip-existing",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "Skipping existing ok trajectory" in res.output
+    assert "Completed 3 run(s)" in res.output
+    assert model.calls == 3
+
+    # run0 was preserved untouched
+    rec0 = load_trajectory(out_dir / "gemini-3.8-flash__e2e-skip-001__hinglish__run0.jsonl")[0]
+    assert rec0.status == "ok"
+    assert rec0.run_date == "2026-01-01T00:00:00+05:30"
+    assert rec0.latency_seconds == 12.345
+
+    # run1 (error), run2 (aborted), run3 (missing) were executed and overwritten with ok
+    for idx in (1, 2, 3):
+        rec = load_trajectory(
+            out_dir / f"gemini-3.8-flash__e2e-skip-001__hinglish__run{idx}.jsonl"
+        )[0]
+        assert rec.status == "ok"
+        assert rec.error_type is None
+        assert rec.error_message is None
+
+    # A second --skip-existing run skips all 4 without calling the model again
+    res2 = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "--task-file",
+            str(task_file),
+            "--model",
+            "gemini-3.8-flash",
+            "--runs",
+            "4",
+            "--lang",
+            "hinglish",
+            "--output-dir",
+            str(out_dir),
+            "--skip-existing",
+        ],
+    )
+    assert res2.exit_code == 0, res2.output
+    assert "Completed 0 run(s)" in res2.output
+    assert model.calls == 3
+
+
+def test_run_fingerprint_invalidation_and_score_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Editing a task field invalidates run_fingerprint for score and --skip-existing."""
+    task = Task.model_validate(
+        {
+            "id": "e2e-fp-001",
+            "category": "upi_balance",
+            "difficulty": "easy",
+            "services": ["upi"],
+            "utterance_hinglish_roman": "Mera balance check karo abhi.",
+            "utterance_english": "Check my balance right now.",
+            "seed_state_id": "upi_default",
+            "expected_final_state": {},
+            "expect_no_state_change": True,
+            "annotator_id": "ann-01",
+            "reviewer_id": "rev-01",
+        }
+    )
+    # Fingerprint reacts to task, prompt template, tools, seeds, temperature, and package version.
+    base_fp = compute_run_fingerprint(task)
+    assert len(base_fp) == 64
+    assert compute_run_fingerprint(task, system_prompt_template="changed {today_date}") != base_fp
+    assert compute_run_fingerprint(task, temperature=0.5) != base_fp
+    assert compute_run_fingerprint(task, package_version="9.9.9") != base_fp
+    assert compute_run_fingerprint(task, tools=[]) != base_fp
+
+    task_file = tmp_path / "fp_tasks.jsonl"
+    _write_tasks(task_file, [task])
+    out_dir = tmp_path / "fp_runs"
+
+    class CountingOkModel(ScriptedChatModel):
+        calls: int = 0
+
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.calls += 1
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    model = CountingOkModel(responses=[AIMessage(content="Balance is 12000.")] * 2)
+    monkeypatch.setattr("hinglish_bench.harness.runner.create_chat_model", lambda *_: model)
+
+    cli_runner = CliRunner()
+    res1 = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "--task-file",
+            str(task_file),
+            "--model",
+            "gemini-3.8-flash",
+            "--runs",
+            "1",
+            "--lang",
+            "hinglish",
+            "--output-dir",
+            str(out_dir),
+        ],
+    )
+    assert res1.exit_code == 0, res1.output
+    assert model.calls == 1
+
+    traj_path = out_dir / "gemini-3.8-flash__e2e-fp-001__hinglish__run0.jsonl"
+    rec_before = load_trajectory(traj_path)[0]
+    assert rec_before.status == "ok"
+    assert rec_before.run_fingerprint == base_fp
+
+    # Score against original task file produces no fingerprint warning.
+    score_ok = cli_runner.invoke(app, ["score", str(out_dir), "--task-file", str(task_file)])
+    assert score_ok.exit_code == 0, score_ok.output
+    assert "run_fingerprint differs" not in score_ok.output
+
+    # Edit a task field -> fingerprint changes.
+    edited_task = task.model_copy(
+        update={"utterance_hinglish_roman": "Bhai mera current balance batao jaldi."}
+    )
+    _write_tasks(task_file, [edited_task])
+    new_fp = compute_run_fingerprint(edited_task)
+    assert new_fp != base_fp
+
+    # `score` warns when trajectory fingerprint differs from current task file.
+    score_stale = cli_runner.invoke(app, ["score", str(out_dir), "--task-file", str(task_file)])
+    assert score_stale.exit_code == 0, score_stale.output
+    assert "Warning:" in score_stale.output
+    assert "run_fingerprint differs from current task file" in score_stale.output
+
+    # `--skip-existing` sees status=ok but stale fingerprint, so it re-executes the run.
+    res2 = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "--task-file",
+            str(task_file),
+            "--model",
+            "gemini-3.8-flash",
+            "--runs",
+            "1",
+            "--lang",
+            "hinglish",
+            "--output-dir",
+            str(out_dir),
+            "--skip-existing",
+        ],
+    )
+    assert res2.exit_code == 0, res2.output
+    assert "Completed 1 run(s)" in res2.output
+    assert model.calls == 2
+
+    rec_after = load_trajectory(traj_path)[0]
+    assert rec_after.status == "ok"
+    assert rec_after.run_fingerprint == new_fp
+
+    score_refreshed = cli_runner.invoke(app, ["score", str(out_dir), "--task-file", str(task_file)])
+    assert score_refreshed.exit_code == 0, score_refreshed.output
+    assert "run_fingerprint differs" not in score_refreshed.output

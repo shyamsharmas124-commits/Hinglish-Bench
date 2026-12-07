@@ -32,6 +32,7 @@ class TrajectoryRecord(BaseModel):
     lang: Language = "hinglish"
     run_index: int = Field(ge=0)
     run_date: str = Field(default_factory=lambda: datetime.now(IST).isoformat())
+    run_fingerprint: str | None = None
     status: RunStatus = "ok"
     error_type: str | None = None
     error_message: str | None = None

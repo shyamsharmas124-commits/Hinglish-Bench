@@ -1,5 +1,6 @@
 """LangGraph agent harness, provider factory, runner, and trajectory writer."""
 
+from hinglish_bench.harness.fingerprint import compute_run_fingerprint
 from hinglish_bench.harness.graph import (
     SYSTEM_PROMPT_TEMPLATE,
     AgentState,
@@ -38,6 +39,7 @@ __all__ = [
     "TrajectoryRecord",
     "build_agent_graph",
     "build_system_prompt",
+    "compute_run_fingerprint",
     "create_chat_model",
     "estimate_cost_usd",
     "extract_retry_after_seconds",

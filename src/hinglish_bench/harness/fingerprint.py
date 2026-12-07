@@ -1,0 +1,101 @@
+"""Deterministic run fingerprinting for skip-existing and stale-score checks."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from langchain_core.tools import BaseTool
+from pydantic import BaseModel
+
+from hinglish_bench import __version__
+from hinglish_bench.harness.graph import SYSTEM_PROMPT_TEMPLATE
+from hinglish_bench.services.base import MockService
+from hinglish_bench.services.railway.db import RailwayService
+from hinglish_bench.services.upi.db import UpiService
+from hinglish_bench.tasks.schema import ServiceName, Task
+
+DEFAULT_SEEDS_DIR = Path("data/seeds")
+
+
+def resolve_seed_path(service_name: ServiceName, seed_state_id: str, seeds_dir: Path) -> Path:
+    """Locate the seed JSON file for `(service_name, seed_state_id)` inside `seeds_dir`."""
+    candidates = [
+        seeds_dir / f"{service_name}_{seed_state_id}.json",
+        seeds_dir / f"{seed_state_id}.json"
+        if seed_state_id.startswith(f"{service_name}_")
+        else None,
+        seeds_dir / f"{service_name}_default.json",
+    ]
+    for candidate in candidates:
+        if candidate is not None and candidate.exists():
+            return candidate
+    raise FileNotFoundError(
+        f"No seed file found for service '{service_name}' and seed_state_id '{seed_state_id}' "
+        f"in {seeds_dir}"
+    )
+
+
+def tools_for_services(service_names: Sequence[ServiceName]) -> list[BaseTool]:
+    """Build LangChain tool definitions for `service_names` without touching SQLite on disk."""
+    factories: dict[ServiceName, type[MockService]] = {
+        "upi": UpiService,
+        "railway": RailwayService,
+    }
+    tools: list[BaseTool] = []
+    for service_name in service_names:
+        svc = factories[service_name](db_path=Path(f"unused_{service_name}.sqlite"))
+        tools.extend(svc.get_tools())
+    return tools
+
+
+def serialize_tool_schemas(tools: Sequence[BaseTool]) -> list[dict[str, Any]]:
+    """Serialize tool names, descriptions, and JSON input schemas deterministically."""
+    schemas: list[dict[str, Any]] = []
+    for tool in tools:
+        schema_cls = tool.get_input_schema()
+        parameters = (
+            schema_cls.model_json_schema()
+            if isinstance(schema_cls, type) and issubclass(schema_cls, BaseModel)
+            else {}
+        )
+        schemas.append(
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": parameters,
+            }
+        )
+    return schemas
+
+
+def compute_run_fingerprint(
+    task: Task,
+    *,
+    seeds_dir: Path = DEFAULT_SEEDS_DIR,
+    temperature: float | None = 0.0,
+    tools: Sequence[BaseTool] | None = None,
+    system_prompt_template: str = SYSTEM_PROMPT_TEMPLATE,
+    package_version: str = __version__,
+) -> str:
+    """Return SHA-256 hex digest of task, prompt template, tool schemas, seeds, temp, version."""
+    active_tools = list(tools) if tools is not None else tools_for_services(task.services)
+    seed_contents = {
+        service_name: resolve_seed_path(service_name, task.seed_state_id, seeds_dir).read_text(
+            encoding="utf-8"
+        )
+        for service_name in task.services
+    }
+    payload = {
+        "package_version": package_version,
+        "seed_files": seed_contents,
+        "system_prompt_template": system_prompt_template,
+        "task": task.model_dump(mode="json"),
+        "temperature": temperature,
+        "tool_schemas": serialize_tool_schemas(active_tools),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

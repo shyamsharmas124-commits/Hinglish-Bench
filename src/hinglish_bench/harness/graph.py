@@ -152,10 +152,11 @@ def build_agent_graph(
                 if last_error is not None and is_quota_exhausted(last_error)
                 else "provider_error"
             )
+            err_status: RunStatus = "aborted" if err_type == "quota_exhausted" else "error"
             return {
                 "step_count": next_step,
                 "temperature_applied": temperature_applied,
-                "status": "error",
+                "status": err_status,
                 "error_type": err_type,
                 "error_message": err_text,
                 "model_calls": updated_calls,
@@ -219,7 +220,7 @@ def build_agent_graph(
 
     def should_continue(state: AgentState) -> Literal["tools", "__end__"]:
         effective_max_steps = state.max_steps if state.max_steps > 0 else max_steps
-        if state.status == "error" or state.terminated_reason is not None:
+        if state.status in ("error", "aborted") or state.terminated_reason is not None:
             return "__end__"
         if state.step_count >= effective_max_steps:
             return "__end__"

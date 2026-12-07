@@ -14,6 +14,7 @@ from langchain_core.tools import BaseTool
 from pydantic import BaseModel
 
 from hinglish_bench.config import BenchmarkConfig
+from hinglish_bench.harness.fingerprint import compute_run_fingerprint, resolve_seed_path
 from hinglish_bench.harness.graph import AgentState, build_agent_graph
 from hinglish_bench.harness.models import (
     create_chat_model,
@@ -24,6 +25,7 @@ from hinglish_bench.harness.trajectory import (
     Language,
     StateDumpRecord,
     TrajectoryRecord,
+    load_trajectory,
     write_state_dump,
     write_trajectory,
 )
@@ -41,20 +43,18 @@ def _sanitize_model_id(model_name: str) -> str:
     return model_name.replace("/", "__").replace(":", "_").replace(" ", "_")
 
 
-def _resolve_seed_path(service_name: ServiceName, seed_state_id: str, seeds_dir: Path) -> Path:
-    candidates = [
-        seeds_dir / f"{service_name}_{seed_state_id}.json",
-        seeds_dir / f"{seed_state_id}.json"
-        if seed_state_id.startswith(f"{service_name}_")
-        else None,
-        seeds_dir / f"{service_name}_default.json",
-    ]
-    for candidate in candidates:
-        if candidate is not None and candidate.exists():
-            return candidate
-    raise FileNotFoundError(
-        f"No seed file found for service '{service_name}' and seed_state_id '{seed_state_id}' "
-        f"in {seeds_dir}"
+def _has_matching_ok_trajectory(traj_path: Path, expected_fingerprint: str) -> bool:
+    """Return True when `traj_path` has `status='ok'` and matches `expected_fingerprint`."""
+    if not traj_path.exists():
+        return False
+    try:
+        records = load_trajectory(traj_path)
+    except OSError, ValueError:
+        return False
+    return (
+        bool(records)
+        and records[-1].status == "ok"
+        and records[-1].run_fingerprint == expected_fingerprint
     )
 
 
@@ -70,7 +70,7 @@ def _create_services(
     services: dict[str, MockService] = {}
     for service_name in task.services:
         svc = factories[service_name](db_path=db_dir / f"{service_name}.sqlite")
-        seed_path = _resolve_seed_path(service_name, task.seed_state_id, seeds_dir)
+        seed_path = resolve_seed_path(service_name, task.seed_state_id, seeds_dir)
         svc.reset_from_seed(seed_path)
         services[service_name] = svc
     return services
@@ -139,6 +139,7 @@ def run_benchmark(
     config: BenchmarkConfig | None = None,
     model_factory: ModelFactory | None = None,
     status_callback: Callable[[str], None] | None = None,
+    skip_existing: bool = False,
 ) -> list[Path]:
     """Run all tasks in `task_file` and write one trajectory JSONL + state dump per run."""
     if runs < 1:
@@ -167,15 +168,24 @@ def run_benchmark(
 
     for task in tasks:
         utterance = task.utterance_hinglish_roman if lang == "hinglish" else task.utterance_english
+        task_fingerprint = compute_run_fingerprint(
+            task,
+            seeds_dir=seeds_dir,
+            temperature=cfg.temperature,
+        )
         for run_index in range(runs):
+            stem = f"{safe_model}__{task.id}__{lang}__run{run_index}"
+            traj_path = output_dir / f"{stem}.jsonl"
+            state_path = output_dir / f"{stem}.state.json"
+
+            if skip_existing and _has_matching_ok_trajectory(traj_path, task_fingerprint):
+                emit(f"Skipping existing ok trajectory: {traj_path}")
+                continue
+
             if cumulative_cost > cfg.budget_cap_usd:
                 raise RuntimeError(
                     f"Budget cap exceeded (${cumulative_cost:.4f} > ${cfg.budget_cap_usd:.4f})"
                 )
-
-            stem = f"{safe_model}__{task.id}__{lang}__run{run_index}"
-            traj_path = output_dir / f"{stem}.jsonl"
-            state_path = output_dir / f"{stem}.state.json"
 
             if circuit_broken:
                 with tempfile.TemporaryDirectory() as tmp_dir:
@@ -191,6 +201,7 @@ def run_benchmark(
                     task_id=task.id,
                     lang=lang,
                     run_index=run_index,
+                    run_fingerprint=task_fingerprint,
                     status="aborted",
                     error_type="circuit_breaker",
                     error_message="aborted: circuit breaker",
@@ -268,6 +279,7 @@ def run_benchmark(
                 task_id=task.id,
                 lang=lang,
                 run_index=run_index,
+                run_fingerprint=task_fingerprint,
                 status=run_status,
                 error_type=err_type,
                 error_message=err_msg,
@@ -300,22 +312,22 @@ def run_benchmark(
             write_state_dump(state_record, state_path)
             written_paths.append(traj_path)
 
-            if run_status == "error":
+            if err_type == "quota_exhausted" and not circuit_broken:
+                circuit_broken = True
+                emit(
+                    f"Circuit breaker tripped immediately for model={model_name} "
+                    "due to quota_exhausted; aborting remaining runs."
+                )
+            elif run_status == "error":
                 consecutive_errors += 1
-                if err_type == "quota_exhausted" and not circuit_broken:
-                    circuit_broken = True
-                    emit(
-                        f"Circuit breaker tripped immediately for model={model_name} "
-                        "due to quota_exhausted; aborting remaining runs."
-                    )
-                elif consecutive_errors >= cfg.circuit_breaker_threshold and not circuit_broken:
+                if consecutive_errors >= cfg.circuit_breaker_threshold and not circuit_broken:
                     circuit_broken = True
                     emit(
                         f"Circuit breaker tripped for model={model_name} after "
                         f"{consecutive_errors} consecutive provider errors; "
                         "aborting remaining runs."
                     )
-            else:
+            elif run_status == "ok":
                 consecutive_errors = 0
 
     return written_paths

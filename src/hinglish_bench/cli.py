@@ -45,6 +45,13 @@ def run(
     budget_cap_usd: Annotated[
         float | None, typer.Option("--budget-cap-usd", help="Override per-run budget cap in USD.")
     ] = None,
+    skip_existing: Annotated[
+        bool,
+        typer.Option(
+            "--skip-existing",
+            help="Skip (model, task, lang, run) entries whose trajectory exists with status=ok.",
+        ),
+    ] = False,
 ) -> None:
     """Execute tasks against reset mock services and write trajectory + state files."""
     config = BenchmarkConfig.from_env()
@@ -62,6 +69,7 @@ def run(
             seeds_dir=seeds_dir,
             config=config,
             status_callback=typer.echo,
+            skip_existing=skip_existing,
         )
     except Exception as exc:  # noqa: BLE001
         typer.echo(f"Run failed: {exc}", err=True)
@@ -80,10 +88,13 @@ def score(
     task_file: Annotated[
         Path, typer.Option("--task-file", help="Path to the JSONL task dataset.")
     ] = Path("data/pilot/tasks.jsonl"),
+    seeds_dir: Annotated[
+        Path, typer.Option("--seeds-dir", help="Directory containing seed JSON files.")
+    ] = Path("data/seeds"),
 ) -> None:
     """Score recorded trajectories and print per-task outcomes and aggregate pass@1."""
     try:
-        report = score_trajectory_dir(trajectories_dir, task_file)
+        report = score_trajectory_dir(trajectories_dir, task_file, seeds_dir=seeds_dir)
     except Exception as exc:  # noqa: BLE001
         typer.echo(f"Score failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -119,9 +130,10 @@ def score(
     if report.aborted_runs:
         typer.echo("\nAborted runs (excluded from pass@1 and error rate):")
         for aborted_item in report.aborted_runs:
+            err_kind = f" error_type={aborted_item.error_type}" if aborted_item.error_type else ""
             typer.echo(
                 f"[ABORTED] model={aborted_item.model_id} lang={aborted_item.lang} "
-                f"task={aborted_item.task_id} run={aborted_item.run_index} | "
+                f"task={aborted_item.task_id} run={aborted_item.run_index}{err_kind} | "
                 f"{aborted_item.error_message or 'aborted: circuit breaker'}"
             )
 
@@ -132,6 +144,9 @@ def score(
             f"Warning: {unknown_cost_count} run(s) had unknown pricing (cost_known=false).",
             err=True,
         )
+
+    for fp_warning in report.fingerprint_warnings:
+        typer.echo(f"Warning: {fp_warning}", err=True)
 
     typer.echo("\nAggregate pass@1:")
     if not report.pass_at_1_by_model_lang:
