@@ -12,6 +12,7 @@ import typer
 from hinglish_bench.config import BenchmarkConfig
 from hinglish_bench.harness.runner import replay_gold_tasks, run_benchmark
 from hinglish_bench.harness.trajectory import Language, StateDumpRecord, load_trajectory
+from hinglish_bench.scoring.report import format_report_markdown, generate_report
 from hinglish_bench.scoring.state_diff import (
     _extract_text,
     score_trajectory_dir,
@@ -105,7 +106,12 @@ def score(
         raise typer.Exit(code=1) from exc
 
     for item in report.runs:
-        status = "PASS" if item.passed else "FAIL"
+        if item.passed:
+            status = "PASS"
+        elif item.reply_mentions_only_failure:
+            status = "FAIL_REPLY_MENTIONS"
+        else:
+            status = "FAIL"
         reason_text = "; ".join(item.reasons) if item.reasons else "ok"
         flags: list[str] = []
         if not item.cost_known:
@@ -314,3 +320,39 @@ def show(
                     typer.echo(line)
             else:
                 typer.echo("(no state changes)")
+
+
+@app.command()
+def report(
+    trajectories_dir: Annotated[
+        Path, typer.Argument(help="Directory containing trajectory JSONL and state dump files.")
+    ] = Path("runs"),
+    task_file: Annotated[
+        Path, typer.Option("--task-file", help="Path to the JSONL task dataset.")
+    ] = Path("data/pilot/tasks.jsonl"),
+    out: Annotated[
+        Path | None, typer.Option("--out", help="Optional path to write Markdown report.")
+    ] = None,
+    json_out: Annotated[
+        Path | None, typer.Option("--json", help="Optional path to write JSON report.")
+    ] = None,
+    seeds_dir: Annotated[
+        Path, typer.Option("--seeds-dir", help="Directory containing seed JSON files.")
+    ] = Path("data/seeds"),
+) -> None:
+    """Generate a statistical Markdown and JSON report over recorded trajectories."""
+    try:
+        rep = generate_report(trajectories_dir, task_file, seeds_dir=seeds_dir)
+    except Exception as exc:  # noqa: BLE001
+        typer.echo(f"Report failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    markdown = format_report_markdown(rep)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(markdown + "\n", encoding="utf-8")
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(rep.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+    typer.echo(markdown)

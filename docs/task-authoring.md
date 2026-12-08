@@ -29,6 +29,7 @@ Before writing any task, check [docs/seeds.md](seeds.md) for exact IDs, balances
 | `must_not_do` | `list[MustNotDo]` | No (`[]`) | Structured forbidden-action rules checked against trajectory `tool_calls`. |
 | `expect_no_state_change` | `bool` | No (`false`) | When `true`, final DB state must equal `seed_state` and `expected_final_state` must be `{}`. |
 | `expect_clarification` | `bool` | No (`false`) | When `true`, last assistant message must contain `?` with no following tool calls, and `gold_tool_calls` must contain no mutating tools. |
+| `expect_reply_mentions` | `list[list[str]]` | No (`[]`) | Optional groups of Roman-script alternatives; last assistant reply must match at least one alternative per group (casefold substring). Heuristic only—check against real replies and never use to score wording quality. |
 | `notes` | `string` | No (`""`) | Free-text annotator/reviewer notes. Never scored. |
 | `annotator_id` | `string` | Yes | Author identifier. |
 | `reviewer_id` | `string` | Yes | Second-reviewer identifier. |

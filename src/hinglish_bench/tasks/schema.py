@@ -75,6 +75,7 @@ class Task(BaseModel):
     must_not_do: list[MustNotDo] = Field(default_factory=list)
     expect_no_state_change: bool = False
     expect_clarification: bool = False
+    expect_reply_mentions: list[list[str]] = Field(default_factory=list)
     notes: str = ""
     annotator_id: str = Field(min_length=1)
     reviewer_id: str = Field(min_length=1)
@@ -100,6 +101,20 @@ class Task(BaseModel):
                 "utterance_hinglish_roman must be at least 10 non-whitespace characters"
             )
         return stripped
+
+    @field_validator("expect_reply_mentions")
+    @classmethod
+    def validate_expect_reply_mentions(cls, groups: list[list[str]]) -> list[list[str]]:
+        """Ensure each `expect_reply_mentions` group has at least one non-empty string."""
+        cleaned: list[list[str]] = []
+        for group in groups:
+            alts = [alt.strip() for alt in group if alt.strip()]
+            if not alts:
+                raise ValueError(
+                    "Each group in expect_reply_mentions must contain at least one non-empty string"
+                )
+            cleaned.append(alts)
+        return cleaned
 
     @model_validator(mode="after")
     def validate_utterances_and_flags(self) -> Task:

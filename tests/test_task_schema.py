@@ -154,3 +154,16 @@ def test_pilot_tasks_file_validates_cleanly() -> None:
     tasks = load_tasks(Path("data/pilot/tasks.jsonl"))
     assert len(tasks) >= 1
     assert all(task.utterance_english.strip() for task in tasks)
+
+
+def test_task_schema_validates_expect_reply_mentions() -> None:
+    """`expect_reply_mentions` accepts non-empty groups and rejects empty groups."""
+    payload = _valid_task_payload()
+    payload["expect_reply_mentions"] = [["sold out", "seat nahi"]]
+    task = Task.model_validate(payload)
+    assert task.expect_reply_mentions == [["sold out", "seat nahi"]]
+
+    bad_payload = _valid_task_payload()
+    bad_payload["expect_reply_mentions"] = [["   "]]
+    with pytest.raises(ValidationError, match="expect_reply_mentions"):
+        Task.model_validate(bad_payload)

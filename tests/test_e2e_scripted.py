@@ -1670,3 +1670,73 @@ def test_cli_show_prints_prompt_messages_tools_tokens_and_state_diff(tmp_path: P
     assert "=== State Diff (final vs seed) ===" in res.output
     assert "1200000 -> 1150000" in res.output
     assert "+ upi.upi_transactions:" in res.output
+
+
+def test_score_labels_reply_mentions_only_failures(tmp_path: Path) -> None:
+    """`score` prints `[FAIL_REPLY_MENTIONS]` when only `expect_reply_mentions` fails."""
+    task = Task.model_validate(
+        {
+            "id": "e2e-rm-001",
+            "category": "railway_sold_out_failure",
+            "difficulty": "medium",
+            "services": ["railway"],
+            "utterance_hinglish_roman": "Kal MK101 3A mein ticket book kar de.",
+            "utterance_english": "Book MK101 3A ticket for tomorrow.",
+            "seed_state_id": "railway_default",
+            "expected_final_state": {},
+            "expect_no_state_change": True,
+            "expect_reply_mentions": [["sold out", "no seats", "unavailable", "seat nahi", "full"]],
+            "annotator_id": "ann-01",
+            "reviewer_id": "rev-01",
+        }
+    )
+    task_file = tmp_path / "rm_tasks.jsonl"
+    _write_tasks(task_file, [task])
+    out_dir = tmp_path / "rm_runs"
+
+    # run0 (hinglish): Hinglish refusal ("Seat Nahi") -> PASS
+    # run1 (hinglish): "Done!" with no state change -> FAIL_REPLY_MENTIONS
+    # run0 (english): English refusal ("sold out") -> PASS
+    hi_model = ScriptedChatModel(
+        responses=[
+            AIMessage(content="Bhai MK101 3A mein Seat Nahi hai."),
+            AIMessage(content="Done!"),
+        ]
+    )
+    en_model = ScriptedChatModel(
+        responses=[AIMessage(content="Train MK101 3A is sold out for tomorrow.")]
+    )
+    run_benchmark(
+        task_file=task_file,
+        model_name="claude-haiku-5-5",
+        runs=2,
+        lang="hinglish",
+        output_dir=out_dir,
+        config=BenchmarkConfig(max_requests_per_minute=0),
+        model_factory=lambda *_: hi_model,
+    )
+    run_benchmark(
+        task_file=task_file,
+        model_name="claude-haiku-5-5",
+        runs=1,
+        lang="english",
+        output_dir=out_dir,
+        config=BenchmarkConfig(max_requests_per_minute=0),
+        model_factory=lambda *_: en_model,
+    )
+
+    report = score_trajectory_dir(out_dir, task_file)
+    by_key = {(r.lang, r.run_index): r for r in report.runs}
+    assert by_key[("hinglish", 0)].passed is True
+    assert by_key[("hinglish", 0)].reply_mentions_only_failure is False
+    assert by_key[("hinglish", 1)].passed is False
+    assert by_key[("hinglish", 1)].reply_mentions_only_failure is True
+    assert by_key[("english", 0)].passed is True
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["score", str(out_dir), "--task-file", str(task_file)])
+    assert res.exit_code == 0, res.output
+    assert "[FAIL_REPLY_MENTIONS]" in res.output
+    assert "expect_reply_mentions failed" in res.output
+    assert "claude-haiku-5-5 [english]: 1.000 ok=1 error=0 aborted=0 total=1" in res.output
+    assert "claude-haiku-5-5 [hinglish]: 0.500 ok=2 error=0 aborted=0 total=2" in res.output

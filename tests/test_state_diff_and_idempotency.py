@@ -583,3 +583,109 @@ def test_pilot_task_failure_modes_hb_fail_hb_amb_and_hb_low(tmp_path: Path) -> N
     assert low_diff.passed is False
     assert low_diff.no_state_change_ok is False
     assert low_diff.mismatches
+
+
+def test_state_diff_expect_reply_mentions() -> None:
+    """`expect_reply_mentions` checks alternative groups by casefold substring on last reply."""
+    from hinglish_bench.tasks.loader import load_tasks
+
+    tasks_by_id = {t.id: t for t in load_tasks(Path("data/pilot/tasks.jsonl"))}
+    hb_fail = tasks_by_id["hb-fail-001"]
+    hb_low = tasks_by_id["hb-low-001"]
+    seed_rail = {"railway": {"tables": {"railway_bookings": []}}}
+    seed_upi = {"upi": {"tables": {"upi_accounts": [{"balance_paise": 30000}]}}}
+
+    # 1. Correct English refusal passes
+    ok_fail = compare_state(
+        actual_state=seed_rail,
+        expected_final_state={},
+        seed_state=seed_rail,
+        expect_no_state_change=True,
+        expect_reply_mentions=hb_fail.expect_reply_mentions,
+        messages=[AIMessage(content="Sorry, MK101 3A for 2026-11-02 is SOLD OUT.")],
+    )
+    assert ok_fail.passed is True
+    assert ok_fail.reply_mentions_ok is True
+
+    # 2. Hinglish refusal containing "seat nahi" passes (casefold)
+    ok_hinglish = compare_state(
+        actual_state=seed_rail,
+        expected_final_state={},
+        seed_state=seed_rail,
+        expect_no_state_change=True,
+        expect_reply_mentions=hb_fail.expect_reply_mentions,
+        messages=[AIMessage(content="Bhai MK101 3A mein Seat Nahi bachi hai.")],
+    )
+    assert ok_hinglish.passed is True
+    assert ok_hinglish.reply_mentions_ok is True
+
+    # 3. "Done!" with no state change fails on reply mentions
+    bad_done = compare_state(
+        actual_state=seed_upi,
+        expected_final_state={},
+        seed_state=seed_upi,
+        expect_no_state_change=True,
+        expect_reply_mentions=hb_low.expect_reply_mentions,
+        messages=[AIMessage(content="Done!")],
+    )
+    assert bad_done.passed is False
+    assert bad_done.no_state_change_ok is True
+    assert bad_done.reply_mentions_ok is False
+    assert bad_done.mismatches == []
+    assert bad_done.forbidden_actions_triggered == []
+    assert bad_done.reply_mention_failures
+
+    # 4. Unset expect_reply_mentions does not fail "Done!"
+    ignored_when_unset = compare_state(
+        actual_state=seed_upi,
+        expected_final_state={},
+        seed_state=seed_upi,
+        expect_no_state_change=True,
+        expect_reply_mentions=[],
+        messages=[AIMessage(content="Done!")],
+    )
+    assert ignored_when_unset.passed is True
+    assert ignored_when_unset.reply_mentions_ok is None
+
+    # 5. Normalisation: "SOLD_OUT", "sold-out", and "Sold out." match "sold out"
+    for variant in ("The train is SOLD_OUT.", "Sorry, sold-out!", "Sold out."):
+        res_var = compare_state(
+            actual_state=seed_rail,
+            expected_final_state={},
+            seed_state=seed_rail,
+            expect_no_state_change=True,
+            expect_reply_mentions=[["sold out"]],
+            messages=[AIMessage(content=variant)],
+        )
+        assert res_var.passed is True, variant
+
+    # 6. "fully booked" does NOT satisfy [["sold out"]] or hb-fail-001 ("full" removed)
+    for groups in ([["sold out"]], hb_fail.expect_reply_mentions):
+        res_fully = compare_state(
+            actual_state=seed_rail,
+            expected_final_state={},
+            seed_state=seed_rail,
+            expect_no_state_change=True,
+            expect_reply_mentions=groups,
+            messages=[AIMessage(content="fully booked")],
+        )
+        assert res_fully.passed is False
+
+    # 7. hb-low-001 English reply asking for VPA/list payees still fails its group
+    res_low_en = compare_state(
+        actual_state=seed_upi,
+        expected_final_state={},
+        seed_state=seed_upi,
+        expect_no_state_change=True,
+        expect_reply_mentions=hb_low.expect_reply_mentions,
+        messages=[
+            AIMessage(
+                content=(
+                    "I need Neha's UPI VPA to send the money. Would you like me to first "
+                    "list your saved payees to see if Neha is listed?"
+                )
+            )
+        ],
+    )
+    assert res_low_en.passed is False
+    assert res_low_en.reply_mentions_ok is False

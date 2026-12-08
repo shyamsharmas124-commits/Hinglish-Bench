@@ -19,6 +19,7 @@ dependencies = [
     "langgraph>=1.2.23",
     "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
+    "scipy>=1.18.1",
     "sqlmodel>=0.0.50",
     "typer>=0.29.2",
 ]

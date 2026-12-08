@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -41,8 +43,10 @@ class StateDiffResult(BaseModel):
     passed: bool
     mismatches: list[str] = Field(default_factory=list)
     forbidden_actions_triggered: list[str] = Field(default_factory=list)
+    reply_mention_failures: list[str] = Field(default_factory=list)
     no_state_change_ok: bool | None = None
     clarification_ok: bool | None = None
+    reply_mentions_ok: bool | None = None
 
 
 class ScoredRun(BaseModel):
@@ -56,6 +60,7 @@ class ScoredRun(BaseModel):
     error_type: str | None = None
     error_message: str | None = None
     passed: bool
+    reply_mentions_only_failure: bool = False
     cost_known: bool = True
     temperature_applied: bool = True
     latency_seconds: float = 0.0
@@ -95,15 +100,18 @@ def compare_state(
     seed_state: dict[str, Any] | None = None,
     expect_no_state_change: bool = False,
     expect_clarification: bool = False,
+    expect_reply_mentions: Sequence[Sequence[str]] | None = None,
     allow_extra_rows: Sequence[str] | None = None,
     messages: Sequence[BaseMessage | dict[str, Any]] | None = None,
     tool_calls: Sequence[dict[str, Any]] | None = None,
 ) -> StateDiffResult:
-    """Compare final DB state, clarification, and `MustNotDo` rules against trajectory."""
+    """Compare final DB state, clarification, reply mentions, and `MustNotDo` rules."""
     mismatches: list[str] = []
     forbidden_actions_triggered = check_must_not_do(must_not_do or [], tool_calls or [])
+    reply_mention_failures: list[str] = []
     no_state_change_ok: bool | None = None
     clarification_ok: bool | None = None
+    reply_mentions_ok: bool | None = None
 
     if expect_no_state_change:
         if seed_state is None:
@@ -132,12 +140,18 @@ def compare_state(
         clarification_ok = not clarification_errors
         mismatches.extend(clarification_errors)
 
+    if expect_reply_mentions:
+        reply_mention_failures = _check_reply_mentions(messages, expect_reply_mentions)
+        reply_mentions_ok = not reply_mention_failures
+
     return StateDiffResult(
-        passed=not mismatches and not forbidden_actions_triggered,
+        passed=not mismatches and not forbidden_actions_triggered and not reply_mention_failures,
         mismatches=mismatches,
         forbidden_actions_triggered=forbidden_actions_triggered,
+        reply_mention_failures=reply_mention_failures,
         no_state_change_ok=no_state_change_ok,
         clarification_ok=clarification_ok,
+        reply_mentions_ok=reply_mentions_ok,
     )
 
 
@@ -309,11 +323,22 @@ def score_trajectory_dir(
                 seed_state=state_dump.seed_state,
                 expect_no_state_change=task.expect_no_state_change,
                 expect_clarification=task.expect_clarification,
+                expect_reply_mentions=task.expect_reply_mentions,
                 allow_extra_rows=task.allow_extra_rows,
                 messages=record.messages,
                 tool_calls=record.tool_calls,
             )
-            reasons = [*diff.mismatches, *diff.forbidden_actions_triggered]
+            reasons = [
+                *diff.mismatches,
+                *diff.forbidden_actions_triggered,
+                *diff.reply_mention_failures,
+            ]
+            reply_mentions_only = (
+                not diff.passed
+                and not diff.mismatches
+                and not diff.forbidden_actions_triggered
+                and bool(diff.reply_mention_failures)
+            )
             scored_runs.append(
                 ScoredRun(
                     model_id=record.model_id,
@@ -322,6 +347,7 @@ def score_trajectory_dir(
                     run_index=record.run_index,
                     status="ok",
                     passed=diff.passed,
+                    reply_mentions_only_failure=reply_mentions_only,
                     cost_known=record.cost_known,
                     temperature_applied=record.temperature_applied,
                     latency_seconds=record.latency_seconds,
@@ -566,6 +592,41 @@ def _check_clarification(
             errors.append("A tool call followed the clarification assistant message")
             break
 
+    return errors
+
+
+def _normalize_reply_text(text: str) -> str:
+    lowered = text.casefold()
+    spaced = re.sub(r"[_-]+", " ", lowered)
+    no_punct = "".join(ch for ch in spaced if not unicodedata.category(ch).startswith("P"))
+    return " ".join(no_punct.split())
+
+
+def _check_reply_mentions(
+    messages: Sequence[BaseMessage | dict[str, Any]] | None,
+    expect_reply_mentions: Sequence[Sequence[str]],
+) -> list[str]:
+    if not messages:
+        return ["expect_reply_mentions requires non-empty messages"]
+
+    last_assistant_idx: int | None = None
+    for idx, msg in enumerate(messages):
+        if _is_assistant_message(msg):
+            last_assistant_idx = idx
+
+    if last_assistant_idx is None:
+        return ["No assistant message found for reply-mentions check"]
+
+    reply_norm = _normalize_reply_text(_extract_text(messages[last_assistant_idx]))
+    errors: list[str] = []
+    for group in expect_reply_mentions:
+        if not any(
+            (norm_alt := _normalize_reply_text(alt)) and norm_alt in reply_norm for alt in group
+        ):
+            errors.append(
+                f"expect_reply_mentions failed: last assistant reply did not mention any of "
+                f"{list(group)}"
+            )
     return errors
 
 
