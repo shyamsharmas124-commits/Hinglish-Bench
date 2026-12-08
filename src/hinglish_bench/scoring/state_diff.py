@@ -381,6 +381,45 @@ def score_trajectory_dir(
     )
 
 
+def summarize_state_diff(
+    seed_state: dict[str, Any],
+    final_state: dict[str, Any],
+) -> list[str]:
+    """Return human-readable change lines comparing `final_state` against `seed_state`."""
+    lines: list[str] = []
+    all_services = sorted(set(seed_state.keys()) | set(final_state.keys()))
+    for svc_name in all_services:
+        seed_svc = seed_state.get(svc_name, {})
+        final_svc = final_state.get(svc_name, {})
+        seed_tables = seed_svc.get("tables", {}) if isinstance(seed_svc, dict) else {}
+        final_tables = final_svc.get("tables", {}) if isinstance(final_svc, dict) else {}
+        all_tables = sorted(set(seed_tables.keys()) | set(final_tables.keys()))
+        for table_name in all_tables:
+            s_rows = seed_tables.get(table_name, [])
+            f_rows = final_tables.get(table_name, [])
+            if s_rows == f_rows:
+                continue
+            common = min(len(s_rows), len(f_rows))
+            for idx in range(common):
+                s_row = s_rows[idx]
+                f_row = f_rows[idx]
+                if s_row != f_row:
+                    if isinstance(s_row, dict) and isinstance(f_row, dict):
+                        changed = {
+                            k: f"{s_row.get(k)!r} -> {f_row.get(k)!r}"
+                            for k in sorted(set(s_row.keys()) | set(f_row.keys()))
+                            if s_row.get(k) != f_row.get(k)
+                        }
+                        lines.append(f"~ {svc_name}.{table_name}[{idx}]: {changed} (row={f_row})")
+                    else:
+                        lines.append(f"~ {svc_name}.{table_name}[{idx}]: {s_row!r} -> {f_row!r}")
+            for idx in range(common, len(f_rows)):
+                lines.append(f"+ {svc_name}.{table_name}: {f_rows[idx]}")
+            for idx in range(common, len(s_rows)):
+                lines.append(f"- {svc_name}.{table_name}: {s_rows[idx]}")
+    return lines
+
+
 def _diff_dicts(expected: Any, actual: Any, path: str) -> list[str]:
     if type(expected) is not type(actual):
         exp_name = type(expected).__name__

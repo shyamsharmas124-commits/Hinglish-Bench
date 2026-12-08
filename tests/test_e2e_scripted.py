@@ -1594,3 +1594,79 @@ def test_request_pacer_enforces_max_requests_per_minute(tmp_path: Path) -> None:
     assert pacer.request_count == 4
     # 30 RPM -> 2.0s spacing: call2 waits 2.0s (model takes 0.5s), call3 1.5s, call4 2.0s.
     assert slept == [2.0, 1.5, 2.0]
+
+
+def test_cli_show_prints_prompt_messages_tools_tokens_and_state_diff(tmp_path: Path) -> None:
+    """`hinglish-bench show` prints prompt, messages, tools, reply, tokens, and diff."""
+    task = Task.model_validate(
+        {
+            "id": "e2e-show-001",
+            "category": "upi_send_money",
+            "difficulty": "easy",
+            "services": ["upi"],
+            "utterance_hinglish_roman": "Priya ko 500 bhej do lunch ke liye.",
+            "utterance_english": "Send 500 to Priya for lunch.",
+            "seed_state_id": "upi_default",
+            "expected_final_state": {
+                "upi": {
+                    "tables": {
+                        "upi_accounts": [
+                            {"upi_id": "aarav.mehta@mockupi", "balance_paise": 1_150_000}
+                        ]
+                    }
+                }
+            },
+            "annotator_id": "ann-01",
+            "reviewer_id": "rev-01",
+        }
+    )
+    task_file = tmp_path / "show_tasks.jsonl"
+    _write_tasks(task_file, [task])
+    out_dir = tmp_path / "show_runs"
+
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "send_money",
+                        "args": {"payee_vpa": "priya.nair@mockupi", "amount": 500},
+                        "id": "call-show-1",
+                    }
+                ],
+                usage_metadata={"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
+            ),
+            AIMessage(
+                content="Sent 500 rupees to Priya.",
+                usage_metadata={"input_tokens": 140, "output_tokens": 20, "total_tokens": 160},
+            ),
+        ]
+    )
+    paths = run_benchmark(
+        task_file=task_file,
+        model_name="claude-haiku-5-5",
+        runs=1,
+        lang="hinglish",
+        output_dir=out_dir,
+        config=BenchmarkConfig(max_requests_per_minute=0),
+        model_factory=lambda *_: model,
+    )
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["show", str(paths[0])])
+    assert res.exit_code == 0, res.output
+    assert "=== System Prompt ===" in res.output
+    assert "Tomorrow is 2026-11-02." in res.output
+    assert "[user] Priya ko 500 bhej do lunch ke liye." in res.output
+    assert (
+        '[tool_call] id=call-show-1 send_money({"amount": 500, "payee_vpa": "priya.nair@mockupi"})'
+        in res.output
+    )
+    assert "[tool_result] name=send_money id=call-show-1:" in res.output
+    assert "=== Final Reply ===" in res.output
+    assert "Sent 500 rupees to Priya." in res.output
+    assert "input_tokens=260 output_tokens=50 total_tokens=310" in res.output
+    assert "=== State Diff (final vs seed) ===" in res.output
+    assert "1200000 -> 1150000" in res.output
+    assert "+ upi.upi_transactions:" in res.output

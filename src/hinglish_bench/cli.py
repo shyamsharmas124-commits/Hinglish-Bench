@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
@@ -10,8 +11,12 @@ import typer
 
 from hinglish_bench.config import BenchmarkConfig
 from hinglish_bench.harness.runner import replay_gold_tasks, run_benchmark
-from hinglish_bench.harness.trajectory import Language
-from hinglish_bench.scoring.state_diff import score_trajectory_dir
+from hinglish_bench.harness.trajectory import Language, StateDumpRecord, load_trajectory
+from hinglish_bench.scoring.state_diff import (
+    _extract_text,
+    score_trajectory_dir,
+    summarize_state_diff,
+)
 from hinglish_bench.tasks.loader import validate_tasks_file
 
 app = typer.Typer(name="hinglish-bench", help="Hinglish agent benchmark CLI.")
@@ -217,3 +222,95 @@ def validate_tasks(
                 failed = True
         if failed:
             raise typer.Exit(code=1)
+
+
+@app.command()
+def show(
+    trajectory_file: Annotated[
+        Path, typer.Argument(help="Path to a recorded trajectory .jsonl file.")
+    ],
+) -> None:
+    """Print system prompt, messages, tool calls/results, final reply, tokens, and state diff."""
+    if not trajectory_file.exists():
+        typer.echo(f"Trajectory file not found: {trajectory_file}", err=True)
+        raise typer.Exit(code=1)
+
+    records = load_trajectory(trajectory_file)
+    if not records:
+        typer.echo(f"No records found in {trajectory_file}", err=True)
+        raise typer.Exit(code=1)
+
+    state_path = trajectory_file.with_suffix(".state.json")
+    state_dump: StateDumpRecord | None = None
+    if state_path.exists():
+        state_dump = StateDumpRecord.model_validate_json(state_path.read_text(encoding="utf-8"))
+
+    for idx, rec in enumerate(records):
+        if idx > 0:
+            typer.echo("\n" + "=" * 60)
+        typer.echo(
+            f"Run: model={rec.model_id} task={rec.task_id} lang={rec.lang} "
+            f"run={rec.run_index} status={rec.status} terminated={rec.terminated_reason}"
+        )
+
+        system_msgs = [
+            _extract_text(m)
+            for m in rec.messages
+            if m.get("type") == "system" or m.get("role") == "system"
+        ]
+        typer.echo("\n=== System Prompt ===")
+        typer.echo(system_msgs[0] if system_msgs else "(none recorded)")
+
+        typer.echo("\n=== Conversation ===")
+        final_reply = ""
+        for msg in rec.messages:
+            mtype = str(msg.get("type") or msg.get("role") or "unknown")
+            text = _extract_text(msg)
+            if mtype == "system":
+                typer.echo(f"[system] {text}")
+            elif mtype in ("human", "user"):
+                typer.echo(f"[user] {text}")
+            elif mtype in ("ai", "assistant"):
+                if text:
+                    typer.echo(f"[assistant] {text}")
+                    final_reply = text
+                for tc in msg.get("tool_calls") or []:
+                    args_str = json.dumps(tc.get("args", {}), sort_keys=True, ensure_ascii=False)
+                    typer.echo(f"  [tool_call] id={tc.get('id')} {tc.get('name')}({args_str})")
+            elif mtype == "tool":
+                typer.echo(
+                    f"[tool_result] name={msg.get('name')} id={msg.get('tool_call_id')}: {text}"
+                )
+            else:
+                typer.echo(f"[{mtype}] {text}")
+
+        if not rec.messages and rec.tool_calls:
+            typer.echo("\n=== Tool Calls ===")
+            for tc in rec.tool_calls:
+                args_str = json.dumps(tc.get("args", {}), sort_keys=True, ensure_ascii=False)
+                typer.echo(f"  [tool_call] id={tc.get('id')} {tc.get('name')}({args_str})")
+            for tr in rec.tool_results:
+                typer.echo(
+                    f"  [tool_result] name={tr.get('name')} "
+                    f"id={tr.get('tool_call_id')}: {tr.get('content')}"
+                )
+
+        typer.echo("\n=== Final Reply ===")
+        typer.echo(final_reply or "(none)")
+
+        typer.echo("\n=== Tokens ===")
+        typer.echo(
+            f"input_tokens={rec.input_tokens} output_tokens={rec.output_tokens} "
+            f"total_tokens={rec.total_tokens}"
+        )
+
+        typer.echo("\n=== State Diff (final vs seed) ===")
+        if state_dump is None:
+            typer.echo(f"(missing state file: {state_path})")
+        else:
+            diffs = summarize_state_diff(state_dump.seed_state, state_dump.final_state)
+            if diffs:
+                for line in diffs:
+                    typer.echo(line)
+            else:
+                typer.echo("(no state changes)")
