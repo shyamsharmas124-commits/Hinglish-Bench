@@ -119,9 +119,18 @@ def score(
         if not item.temperature_applied:
             flags.append("temperature_applied=false")
         flag_suffix = f" [{' '.join(flags)}]" if flags else ""
+        cause_suffix = ""
+        if not item.passed and item.failure_cause is not None:
+            show_detail = (
+                item.failure_detail
+                if item.failure_cause in ("wrong_state", "wrong_date", "invented_args")
+                else None
+            )
+            detail = f"({show_detail})" if show_detail else ""
+            cause_suffix = f" failure_cause={item.failure_cause}{detail}"
         typer.echo(
             f"[{status}]{flag_suffix} model={item.model_id} lang={item.lang} "
-            f"task={item.task_id} run={item.run_index} "
+            f"task={item.task_id} run={item.run_index}{cause_suffix} "
             f"latency={item.latency_seconds:.3f}s model={item.model_seconds:.3f}s "
             f"retries={item.retry_count} wait={item.wait_seconds:.3f}s | {reason_text}"
         )
@@ -130,9 +139,10 @@ def score(
         typer.echo("\nErrored runs (excluded from pass@1):")
         for err_item in report.error_runs:
             err_kind = f" error_type={err_item.error_type}" if err_item.error_type else ""
+            err_cause = f" failure_cause={err_item.failure_cause}" if err_item.failure_cause else ""
             typer.echo(
                 f"[ERROR] model={err_item.model_id} lang={err_item.lang} "
-                f"task={err_item.task_id} run={err_item.run_index}{err_kind} "
+                f"task={err_item.task_id} run={err_item.run_index}{err_cause}{err_kind} "
                 f"latency={err_item.latency_seconds:.3f}s model={err_item.model_seconds:.3f}s "
                 f"retries={err_item.retry_count} wait={err_item.wait_seconds:.3f}s | "
                 f"{err_item.error_message or 'provider error'}"
@@ -142,9 +152,12 @@ def score(
         typer.echo("\nAborted runs (excluded from pass@1 and error rate):")
         for aborted_item in report.aborted_runs:
             err_kind = f" error_type={aborted_item.error_type}" if aborted_item.error_type else ""
+            ab_cause = (
+                f" failure_cause={aborted_item.failure_cause}" if aborted_item.failure_cause else ""
+            )
             typer.echo(
                 f"[ABORTED] model={aborted_item.model_id} lang={aborted_item.lang} "
-                f"task={aborted_item.task_id} run={aborted_item.run_index}{err_kind} | "
+                f"task={aborted_item.task_id} run={aborted_item.run_index}{ab_cause}{err_kind} | "
                 f"{aborted_item.error_message or 'aborted: circuit breaker'}"
             )
 

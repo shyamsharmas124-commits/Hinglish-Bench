@@ -15,7 +15,11 @@ cp .env.example .env
 uv run hinglish-bench validate-tasks data/pilot/tasks.jsonl
 uv run hinglish-bench run --task-file data/pilot/tasks.jsonl --model claude-haiku-5-5 --runs 1 --lang hinglish
 uv run hinglish-bench score runs --task-file data/pilot/tasks.jsonl
+uv run hinglish-bench show runs/<trajectory>.jsonl
+uv run hinglish-bench report runs --task-file data/pilot/tasks.jsonl --out report.md --json report.json
 ```
+
+See [docs/README.md](docs/README.md) for report metrics and statistical definitions.
 
 ## Checks
 

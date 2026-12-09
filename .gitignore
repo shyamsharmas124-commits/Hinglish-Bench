@@ -19,5 +19,6 @@ wheels/
 *.sqlite
 *.sqlite3
 runs/
+report.*
 .pytest_cache/
 .ruff_cache/

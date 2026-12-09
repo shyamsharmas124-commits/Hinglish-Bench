@@ -30,6 +30,7 @@ Before writing any task, check [docs/seeds.md](seeds.md) for exact IDs, balances
 | `expect_no_state_change` | `bool` | No (`false`) | When `true`, final DB state must equal `seed_state` and `expected_final_state` must be `{}`. |
 | `expect_clarification` | `bool` | No (`false`) | When `true`, last assistant message must contain `?` with no following tool calls, and `gold_tool_calls` must contain no mutating tools. |
 | `expect_reply_mentions` | `list[list[str]]` | No (`[]`) | Optional groups of Roman-script alternatives; last assistant reply must match at least one alternative per group (casefold substring). Heuristic only—check against real replies and never use to score wording quality. |
+| `expected_date` | `string \| null` | No (`null`) | Optional expected ISO-8601 date (`YYYY-MM-DD`) for railway date-argument failure attribution (`wrong_date`). |
 | `notes` | `string` | No (`""`) | Free-text annotator/reviewer notes. Never scored. |
 | `annotator_id` | `string` | Yes | Author identifier. |
 | `reviewer_id` | `string` | Yes | Second-reviewer identifier. |
@@ -128,3 +129,4 @@ Before submitting a task, verify every item and run `uv run hinglish-bench valid
 - [ ] **Unique valid end state:** Is there exactly one valid end state (or an explicit `expect_clarification` / `expect_no_state_change` outcome), with no accidental ambiguity?
 - [ ] **Faithful English twin:** Does `utterance_english` say the exact same thing—same amounts, dates, constraints, and ambiguities—without adding extra hints?
 - [ ] **Seed coupling:** Would the task break or become misleading if a payee, balance, fare, or availability in [docs/seeds.md](seeds.md) changes? Make sure `expected_final_state`, `gold_tool_calls`, and `seed_state_id` are aligned with the seed.
+- [ ] **Railway `expected_date`:** Every railway task MUST set `expected_date` (`YYYY-MM-DD`) so date mistakes classify under `wrong_date` instead of falling back to `wrong_state`.

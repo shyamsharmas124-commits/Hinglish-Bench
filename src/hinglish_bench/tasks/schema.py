@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -76,6 +77,7 @@ class Task(BaseModel):
     expect_no_state_change: bool = False
     expect_clarification: bool = False
     expect_reply_mentions: list[list[str]] = Field(default_factory=list)
+    expected_date: str | None = None
     notes: str = ""
     annotator_id: str = Field(min_length=1)
     reviewer_id: str = Field(min_length=1)
@@ -115,6 +117,25 @@ class Task(BaseModel):
                 )
             cleaned.append(alts)
         return cleaned
+
+    @field_validator("expected_date")
+    @classmethod
+    def validate_expected_date(cls, value: str | None) -> str | None:
+        """Ensure optional `expected_date` is a valid ISO-8601 `YYYY-MM-DD` date."""
+        if value is None:
+            return None
+        stripped = value.strip()
+        try:
+            date.fromisoformat(stripped)
+        except ValueError as exc:
+            raise ValueError(
+                f"expected_date must be a valid YYYY-MM-DD ISO-8601 date, got {value!r}"
+            ) from exc
+        if len(stripped) != 10:
+            raise ValueError(
+                f"expected_date must be a valid YYYY-MM-DD ISO-8601 date, got {value!r}"
+            )
+        return stripped
 
     @model_validator(mode="after")
     def validate_utterances_and_flags(self) -> Task:

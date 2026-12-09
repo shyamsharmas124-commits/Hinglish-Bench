@@ -167,3 +167,32 @@ def test_task_schema_validates_expect_reply_mentions() -> None:
     bad_payload["expect_reply_mentions"] = [["   "]]
     with pytest.raises(ValidationError, match="expect_reply_mentions"):
         Task.model_validate(bad_payload)
+
+
+def test_task_schema_expected_date_and_pilot_assignments() -> None:
+    """`expected_date` validates ISO-8601 dates and is set on every railway pilot task."""
+    payload = _valid_task_payload()
+    payload["expected_date"] = "2026-11-02"
+    assert Task.model_validate(payload).expected_date == "2026-11-02"
+
+    bad_payload = _valid_task_payload()
+    bad_payload["expected_date"] = "tomorrow"
+    with pytest.raises(ValidationError, match="expected_date"):
+        Task.model_validate(bad_payload)
+
+    pilot_tasks = {t.id: t for t in load_tasks(Path("data/pilot/tasks.jsonl"))}
+    expected_dates = {
+        "hb-cond-001": "2026-11-02",
+        "hb-fail-001": "2026-11-02",
+        "hb-temp-001": "2026-11-01",
+        "hb-temp-002": "2026-11-02",
+        "hb-temp-003": "2026-11-03",
+        "hb-temp-004": "2026-11-03",
+        "hb-temp-005": "2026-11-04",
+    }
+    for tid, task in pilot_tasks.items():
+        if "railway" in task.services:
+            assert task.expected_date is not None, f"Railway task {tid} must set expected_date"
+            assert task.expected_date == expected_dates[tid]
+        else:
+            assert task.expected_date is None

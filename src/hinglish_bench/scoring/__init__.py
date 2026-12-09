@@ -1,43 +1,61 @@
 """Deterministic state-diff scoring and benchmark metrics."""
 
-from hinglish_bench.scoring.metrics import aggregate_pass_at_1, pass_at_1, pass_pow_k
+from hinglish_bench.scoring.metrics import (
+    aggregate_pass_at_1,
+    pass_at_1,
+    pass_pow_k,
+    unbiased_pass_pow_k,
+)
 from hinglish_bench.scoring.report import (
     BenchmarkReport,
     CategoryBreakdown,
     LanguageSummary,
     ModelReport,
     PairedStats,
+    PassPowKResult,
+    TaskBreakdown,
+    TaskLangOutcome,
     format_report_markdown,
     generate_report,
 )
 from hinglish_bench.scoring.state_diff import (
+    FAILURE_CAUSES,
     IGNORED_STATE_FIELDS,
     IGNORED_TOOL_ARG_FIELDS,
+    FailureCause,
     ScoredRun,
     ScoreReport,
     StateDiffResult,
     check_must_not_do,
     compare_state,
+    derive_failure_cause,
     score_trajectory_dir,
 )
 
 __all__ = [
+    "FAILURE_CAUSES",
     "IGNORED_STATE_FIELDS",
     "IGNORED_TOOL_ARG_FIELDS",
     "BenchmarkReport",
     "CategoryBreakdown",
+    "FailureCause",
     "LanguageSummary",
     "ModelReport",
     "PairedStats",
+    "PassPowKResult",
     "ScoreReport",
     "ScoredRun",
     "StateDiffResult",
+    "TaskBreakdown",
+    "TaskLangOutcome",
     "aggregate_pass_at_1",
     "check_must_not_do",
     "compare_state",
+    "derive_failure_cause",
     "format_report_markdown",
     "generate_report",
     "pass_at_1",
     "pass_pow_k",
     "score_trajectory_dir",
+    "unbiased_pass_pow_k",
 ]

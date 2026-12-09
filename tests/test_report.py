@@ -146,9 +146,19 @@ def test_report_all_equal_results_and_underpowered_warning(tmp_path: Path) -> No
 
     md = format_report_markdown(rep)
     assert "underpowered" in md.lower()
-    assert "majority vote" in md.lower()
+    assert "task pass rate (majority vote)" in md.lower()
     assert "significant" not in md.lower()
     assert "significant" not in rep.model_dump_json().lower()
+    assert m.paired.per_run_hinglish_minus_english == 0.0
+    assert m.paired.per_run_diff_ci_low == 0.0
+    assert m.paired.per_run_diff_ci_high == 0.0
+    # Single-run tasks: pass^1 is defined, pass^2 and pass^3 have n_tasks=0
+    assert m.by_language["hinglish"].pass_pow_k[1].value == round(4 / 6, 4)
+    assert m.by_language["hinglish"].pass_pow_k[1].n_tasks == 6
+    assert m.by_language["hinglish"].pass_pow_k[2].value is None
+    assert m.by_language["hinglish"].pass_pow_k[2].n_tasks == 0
+    assert m.by_language["hinglish"].pass_pow_k[3].value is None
+    assert m.by_language["hinglish"].pass_pow_k[3].n_tasks == 0
 
 
 def test_report_clear_gap_cli_out_and_json_no_significant_wording(tmp_path: Path) -> None:
@@ -351,12 +361,26 @@ def test_report_excludes_missing_twins_errors_aborted_and_uses_majority_vote(
     # Hinglish ok tasks: t-both-pass (T), t-tie-hi (F tie), t-missing-en (T), t-errored-en (T)
     assert m.by_language["hinglish"].n_tasks == 4
     assert m.by_language["hinglish"].n_passed == 3
-    assert m.by_language["hinglish"].pass_at_1 == 0.75
+    assert m.by_language["hinglish"].task_pass_rate == 0.75
+    # Per-run hinglish: (2+1+1+1)/(3+2+1+1) = 5/7
+    assert m.by_language["hinglish"].n_passed_runs == 5
+    assert m.by_language["hinglish"].n_ok_runs == 7
+    assert m.by_language["hinglish"].per_run_pass_rate == round(5 / 7, 4)
+    # pass^k for hinglish:
+    # k=1 (4 eligible: 2/3, 1/2, 1/1, 1/1) -> (2/3 + 0.5 + 1 + 1)/4 = 19/24 = 0.7917
+    assert m.by_language["hinglish"].pass_pow_k[1].n_tasks == 4
+    assert m.by_language["hinglish"].pass_pow_k[1].value == round(19 / 24, 4)
+    # k=2 (2 eligible: t-both-pass C(2,2)/C(3,2)=1/3, t-tie-hi C(1,2)/C(2,2)=0) -> 1/6 = 0.1667
+    assert m.by_language["hinglish"].pass_pow_k[2].n_tasks == 2
+    assert m.by_language["hinglish"].pass_pow_k[2].value == round(1 / 6, 4)
+    # k=3 (1 eligible: t-both-pass C(2,3)/C(3,3)=0) -> 0.0
+    assert m.by_language["hinglish"].pass_pow_k[3].n_tasks == 1
+    assert m.by_language["hinglish"].pass_pow_k[3].value == 0.0
 
     # English ok tasks: t-both-pass (True), t-tie-hi (True), t-aborted-hi (True) -> 3/3
     assert m.by_language["english"].n_tasks == 3
     assert m.by_language["english"].n_passed == 3
-    assert m.by_language["english"].pass_at_1 == 1.0
+    assert m.by_language["english"].task_pass_rate == 1.0
 
     # Paired tasks: ONLY t-both-pass and t-tie-hi have ok runs in both languages
     assert m.paired.n_paired == 2
@@ -364,4 +388,161 @@ def test_report_excludes_missing_twins_errors_aborted_and_uses_majority_vote(
     assert m.paired.english_only == 1
     assert m.paired.hinglish_only == 0
     assert m.paired.neither == 0
+    # Paired per-run: hinglish=(2+1)/(3+2)=3/5=0.6, english=2/2=1.0 -> diff=-0.4
+    assert m.paired.hinglish_ok_runs == 5
+    assert m.paired.english_ok_runs == 2
+    assert m.paired.per_run_hinglish_pass_rate == 0.6
+    assert m.paired.per_run_english_pass_rate == 1.0
+    assert m.paired.per_run_hinglish_minus_english == -0.4
+    assert m.paired.per_run_hinglish_minus_english is not None
+    assert m.paired.per_run_diff_ci_low is not None and m.paired.per_run_diff_ci_high is not None
+    assert (
+        m.paired.per_run_diff_ci_low
+        <= m.paired.per_run_hinglish_minus_english
+        <= m.paired.per_run_diff_ci_high
+    )
+
+    by_task_map = {row.task_id: row for row in m.by_task}
+    assert by_task_map["t-both-pass"].hinglish.ok_passes == 2
+    assert by_task_map["t-both-pass"].hinglish.ok_runs == 3
+    assert by_task_map["t-both-pass"].hinglish.flipping is True
+    assert by_task_map["t-both-pass"].flipping is True
+    assert by_task_map["t-errored-en"].english.error_runs == 1
+    assert by_task_map["t-errored-en"].english.ok_runs == 0
+    assert by_task_map["t-errored-en"].english.majority_passed is None
+    assert by_task_map["t-aborted-hi"].hinglish.aborted_runs == 1
     assert json.loads(rep.model_dump_json())["scipy_version"] == rep.scipy_version
+
+
+def test_report_multi_run_unbiased_pass_pow_k_two_stage_ci_and_flipping_table(
+    tmp_path: Path,
+) -> None:
+    """Verify multi-run per-run CI, unbiased pass^k (k=1..3), flipping tasks, and clustered diff."""
+    tasks = [_make_task(f"mr-{i:03d}", category="cat_x") for i in range(4)]
+    task_file = tmp_path / "mr_tasks.jsonl"
+    task_file.write_text(
+        "\n".join(t.model_dump_json() for t in tasks) + "\n",
+        encoding="utf-8",
+    )
+    runs_dir = tmp_path / "mr_runs"
+
+    # Hinglish (3 runs/task): [3/3, 2/3 (flip), 1/3 (flip), 0/3] -> 6/12 = 0.5 per-run, 2/4 maj
+    # English  (3 runs/task): [3/3, 3/3,        3/3,        0/3] -> 9/12 = 0.75 per-run, 3/4 maj
+    hi_patterns = [
+        (True, True, True),
+        (True, False, True),
+        (False, True, False),
+        (False, False, False),
+    ]
+    en_patterns = [
+        (True, True, True),
+        (True, True, True),
+        (True, True, True),
+        (False, False, False),
+    ]
+    for task, hi_seq, en_seq in zip(tasks, hi_patterns, en_patterns, strict=True):
+        for r_idx, ok in enumerate(hi_seq):
+            _write_synthetic_run(
+                runs_dir,
+                model_id="test-model",
+                task_id=task.id,
+                lang="hinglish",
+                run_index=r_idx,
+                passed=ok,
+            )
+        for r_idx, ok in enumerate(en_seq):
+            _write_synthetic_run(
+                runs_dir,
+                model_id="test-model",
+                task_id=task.id,
+                lang="english",
+                run_index=r_idx,
+                passed=ok,
+            )
+
+    rep = generate_report(runs_dir, task_file)
+    m = rep.models[0]
+
+    hi = m.by_language["hinglish"]
+    assert hi.n_tasks == 4
+    assert hi.n_passed == 2
+    assert hi.task_pass_rate == 0.5
+    assert hi.n_passed_runs == 6
+    assert hi.n_ok_runs == 12
+    assert hi.per_run_pass_rate == 0.5
+    assert hi.per_run_ci_low is not None and hi.per_run_ci_high is not None
+    assert hi.per_run_ci_low <= 0.5 <= hi.per_run_ci_high
+    assert hi.per_run_ci_low < hi.per_run_ci_high
+
+    # Unbiased pass^k for Hinglish:
+    # c=[3,2,1,0], n=3:
+    # k=1: (1 + 2/3 + 1/3 + 0)/4 = 0.5
+    # k=2: (1 + 1/3 + 0 + 0)/4 = 1/3 = 0.3333
+    # k=3: (1 + 0 + 0 + 0)/4 = 0.25
+    assert hi.pass_pow_k[1].value == 0.5
+    assert hi.pass_pow_k[2].value == round(1 / 3, 4)
+    assert hi.pass_pow_k[3].value == 0.25
+    assert all(hi.pass_pow_k[k].n_tasks == 4 for k in (1, 2, 3))
+
+    en = m.by_language["english"]
+    assert en.per_run_pass_rate == 0.75
+    assert all(en.pass_pow_k[k].value == 0.75 for k in (1, 2, 3))
+
+    # Paired stats: majority diff = 2/4 - 3/4 = -0.25; per-run diff = 6/12 - 9/12 = -0.25
+    assert m.paired.hinglish_minus_english == -0.25
+    assert m.paired.per_run_hinglish_minus_english == -0.25
+    assert m.paired.per_run_diff_ci_low is not None and m.paired.per_run_diff_ci_high is not None
+    assert m.paired.per_run_diff_ci_low < -0.25 < m.paired.per_run_diff_ci_high
+    assert m.failure_causes == {
+        "hinglish": {"wrong_state": 6},
+        "english": {"wrong_state": 3},
+    }
+
+    md = format_report_markdown(rep)
+    assert "Task pass rate (majority vote)" in md
+    assert "Per-Run Pass Rate" in md
+    assert "pass^k by Language" in md
+    assert "Paired Per-Run Difference (Task-Clustered Bootstrap CI)" in md
+    assert "Per-Task Breakdown (Passes / ok Runs)" in md
+    assert "### Failure-Cause Counts by Language" in md
+    assert "| wrong_state | 6 | 3 | 9 |" in md
+    assert "| mr-001 | cat_x | 2/3 | PASS | 3/3 | PASS | hinglish |" in md
+    assert "| mr-002 | cat_x | 1/3 | FAIL | 3/3 | PASS | hinglish |" in md
+    assert "significant" not in md.lower()
+
+
+def test_per_run_bootstrap_single_task_multi_run_resamples_within_task(tmp_path: Path) -> None:
+    """With 1 task and 3 runs (1/3), two-stage bootstrap still captures within-task variance."""
+    task = _make_task("single-001", category="cat_x")
+    task_file = tmp_path / "single_task.jsonl"
+    task_file.write_text(task.model_dump_json() + "\n", encoding="utf-8")
+    runs_dir = tmp_path / "single_runs"
+
+    for r_idx, ok in enumerate((True, False, False)):
+        _write_synthetic_run(
+            runs_dir,
+            model_id="test-model",
+            task_id=task.id,
+            lang="hinglish",
+            run_index=r_idx,
+            passed=ok,
+        )
+        _write_synthetic_run(
+            runs_dir,
+            model_id="test-model",
+            task_id=task.id,
+            lang="english",
+            run_index=r_idx,
+            passed=True,
+        )
+
+    rep = generate_report(runs_dir, task_file)
+    hi = rep.models[0].by_language["hinglish"]
+    assert hi.per_run_pass_rate == round(1 / 3, 4)
+    assert hi.per_run_pass_rate is not None
+    assert hi.per_run_ci_low is not None and hi.per_run_ci_high is not None
+    # Within-task resampling yields 0/3..3/3 across 10,000 draws -> non-degenerate CI
+    assert hi.per_run_ci_low < hi.per_run_pass_rate < hi.per_run_ci_high
+    p = rep.models[0].paired
+    assert p.per_run_diff_ci_low is not None and p.per_run_diff_ci_high is not None
+    assert p.per_run_diff_ci_low < -0.5 < p.per_run_diff_ci_high

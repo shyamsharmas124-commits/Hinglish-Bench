@@ -2,21 +2,61 @@
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from pydantic import BaseModel, Field
 
 from hinglish_bench.config import BenchmarkConfig
-from hinglish_bench.harness.fingerprint import DEFAULT_SEEDS_DIR, compute_run_fingerprint
+from hinglish_bench.harness.fingerprint import (
+    DEFAULT_SEEDS_DIR,
+    compute_run_fingerprint,
+    resolve_seed_path,
+)
 from hinglish_bench.harness.trajectory import RunStatus, StateDumpRecord, load_trajectory
 from hinglish_bench.scoring.metrics import aggregate_pass_at_1
 from hinglish_bench.tasks.loader import load_tasks
-from hinglish_bench.tasks.schema import MustNotDo
+from hinglish_bench.tasks.schema import MUTATING_TOOL_NAMES, MustNotDo, RailwayToolName, Task
+
+RAILWAY_TOOL_NAMES: frozenset[str] = frozenset(get_args(RailwayToolName))
+INVENTED_ARG_ERROR_TYPES: frozenset[str] = frozenset(
+    {
+        "InvalidStation",
+        "UnknownPassenger",
+        "UnknownPayee",
+        "InvalidTravelClass",
+        "InvalidDate",
+    }
+)
+
+FailureCause = Literal[
+    "provider_error",
+    "aborted",
+    "must_not_do_violated",
+    "wrong_state",
+    "wrong_date",
+    "invented_args",
+    "asked_instead_of_acting",
+    "reply_check_failed",
+    "other",
+]
+
+FAILURE_CAUSES: tuple[FailureCause, ...] = (
+    "provider_error",
+    "aborted",
+    "must_not_do_violated",
+    "wrong_date",
+    "invented_args",
+    "wrong_state",
+    "asked_instead_of_acting",
+    "reply_check_failed",
+    "other",
+)
 
 EXACT_ROW_COUNT_TABLES: dict[str, str] = {
     "upi_transactions": "tx_id",
@@ -42,6 +82,7 @@ class StateDiffResult(BaseModel):
 
     passed: bool
     mismatches: list[str] = Field(default_factory=list)
+    state_mismatches: list[str] = Field(default_factory=list)
     forbidden_actions_triggered: list[str] = Field(default_factory=list)
     reply_mention_failures: list[str] = Field(default_factory=list)
     no_state_change_ok: bool | None = None
@@ -60,6 +101,8 @@ class ScoredRun(BaseModel):
     error_type: str | None = None
     error_message: str | None = None
     passed: bool
+    failure_cause: FailureCause | None = None
+    failure_detail: str | None = None
     reply_mentions_only_failure: bool = False
     cost_known: bool = True
     temperature_applied: bool = True
@@ -107,6 +150,7 @@ def compare_state(
 ) -> StateDiffResult:
     """Compare final DB state, clarification, reply mentions, and `MustNotDo` rules."""
     mismatches: list[str] = []
+    state_mismatches: list[str] = []
     forbidden_actions_triggered = check_must_not_do(must_not_do or [], tool_calls or [])
     reply_mention_failures: list[str] = []
     no_state_change_ok: bool | None = None
@@ -116,24 +160,27 @@ def compare_state(
     if expect_no_state_change:
         if seed_state is None:
             no_state_change_ok = False
-            mismatches.append("seed_state is required when expect_no_state_change=True")
+            msg = "seed_state is required when expect_no_state_change=True"
+            mismatches.append(msg)
+            state_mismatches.append(msg)
         else:
             state_diffs = _diff_dicts(seed_state, actual_state, path="state")
             no_state_change_ok = not state_diffs
             mismatches.extend(state_diffs)
+            state_mismatches.extend(state_diffs)
 
     if expected_final_state:
-        mismatches.extend(
-            _diff_expected(
-                expected_final_state,
-                actual_state,
-                path="expected",
-                allow_extra_rows=set(allow_extra_rows or ()),
-                seed_cursor=seed_state,
-                table_name=None,
-                row_table_name=None,
-            )
+        expected_diffs = _diff_expected(
+            expected_final_state,
+            actual_state,
+            path="expected",
+            allow_extra_rows=set(allow_extra_rows or ()),
+            seed_cursor=seed_state,
+            table_name=None,
+            row_table_name=None,
         )
+        mismatches.extend(expected_diffs)
+        state_mismatches.extend(expected_diffs)
 
     if expect_clarification:
         clarification_errors = _check_clarification(messages)
@@ -147,6 +194,7 @@ def compare_state(
     return StateDiffResult(
         passed=not mismatches and not forbidden_actions_triggered and not reply_mention_failures,
         mismatches=mismatches,
+        state_mismatches=state_mismatches,
         forbidden_actions_triggered=forbidden_actions_triggered,
         reply_mention_failures=reply_mention_failures,
         no_state_change_ok=no_state_change_ok,
@@ -259,6 +307,8 @@ def score_trajectory_dir(
                         error_type=record.error_type,
                         error_message=record.error_message,
                         passed=False,
+                        failure_cause="aborted",
+                        failure_detail=record.error_type,
                         cost_known=record.cost_known,
                         temperature_applied=record.temperature_applied,
                         latency_seconds=record.latency_seconds,
@@ -282,6 +332,8 @@ def score_trajectory_dir(
                         error_type=record.error_type,
                         error_message=record.error_message,
                         passed=False,
+                        failure_cause="provider_error",
+                        failure_detail=record.error_type,
                         cost_known=record.cost_known,
                         temperature_applied=record.temperature_applied,
                         latency_seconds=record.latency_seconds,
@@ -303,6 +355,8 @@ def score_trajectory_dir(
                         run_index=record.run_index,
                         status="ok",
                         passed=False,
+                        failure_cause="other",
+                        failure_detail=f"unknown task_id {record.task_id}",
                         cost_known=record.cost_known,
                         temperature_applied=record.temperature_applied,
                         latency_seconds=record.latency_seconds,
@@ -316,6 +370,8 @@ def score_trajectory_dir(
                 agg_inputs.append((record.model_id, record.lang, False))
                 continue
 
+            effective_calls = _extract_tool_calls(record.tool_calls, record.messages)
+            effective_results = _extract_tool_results(record.tool_results, record.messages)
             diff = compare_state(
                 actual_state=state_dump.final_state,
                 expected_final_state=task.expected_final_state,
@@ -326,7 +382,7 @@ def score_trajectory_dir(
                 expect_reply_mentions=task.expect_reply_mentions,
                 allow_extra_rows=task.allow_extra_rows,
                 messages=record.messages,
-                tool_calls=record.tool_calls,
+                tool_calls=effective_calls,
             )
             reasons = [
                 *diff.mismatches,
@@ -339,6 +395,19 @@ def score_trajectory_dir(
                 and not diff.forbidden_actions_triggered
                 and bool(diff.reply_mention_failures)
             )
+            failure_cause, failure_detail = derive_failure_cause(
+                status="ok",
+                error_type=record.error_type,
+                task=task,
+                diff=diff,
+                messages=record.messages,
+                tool_calls=effective_calls,
+                tool_results=effective_results,
+                seed_state=state_dump.seed_state,
+                actual_state=state_dump.final_state,
+                lang=record.lang,
+                seeds_dir=seeds_dir,
+            )
             scored_runs.append(
                 ScoredRun(
                     model_id=record.model_id,
@@ -347,6 +416,8 @@ def score_trajectory_dir(
                     run_index=record.run_index,
                     status="ok",
                     passed=diff.passed,
+                    failure_cause=failure_cause,
+                    failure_detail=failure_detail,
                     reply_mentions_only_failure=reply_mentions_only,
                     cost_known=record.cost_known,
                     temperature_applied=record.temperature_applied,
@@ -667,6 +738,392 @@ def _extract_text(msg: BaseMessage | dict[str, Any]) -> str:
                 parts.append(str(block.get("text", "")))
         return "\n".join(parts)
     return str(content)
+
+
+def _extract_tool_calls(
+    tool_calls: Sequence[dict[str, Any]] | None,
+    messages: Sequence[BaseMessage | dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if tool_calls:
+        return [dict(tc) for tc in tool_calls]
+    extracted: list[dict[str, Any]] = []
+    for msg in messages or ():
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            for tc in msg.tool_calls:
+                extracted.append({"name": tc["name"], "args": dict(tc["args"]), "id": tc.get("id")})
+        elif isinstance(msg, dict) and _is_assistant_message(msg):
+            for tc in msg.get("tool_calls") or ():
+                if isinstance(tc, dict):
+                    extracted.append(dict(tc))
+    return extracted
+
+
+def _extract_tool_results(
+    tool_results: Sequence[dict[str, Any]] | None,
+    messages: Sequence[BaseMessage | dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if tool_results:
+        return [dict(tr) for tr in tool_results]
+    extracted: list[dict[str, Any]] = []
+    for msg in messages or ():
+        if isinstance(msg, ToolMessage):
+            extracted.append(
+                {
+                    "name": msg.name,
+                    "tool_call_id": msg.tool_call_id,
+                    "content": msg.content,
+                }
+            )
+        elif isinstance(msg, dict) and _is_tool_result(msg):
+            extracted.append(
+                {
+                    "name": msg.get("name"),
+                    "tool_call_id": msg.get("tool_call_id"),
+                    "content": msg.get("content", ""),
+                }
+            )
+    return extracted
+
+
+def _parse_tool_payload(content: Any) -> dict[str, Any] | None:
+    if isinstance(content, dict):
+        return content
+    if isinstance(content, str):
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _format_diff_value(val: Any) -> str:
+    if isinstance(val, bool) or val is None:
+        return repr(val)
+    if isinstance(val, (str, int, float)):
+        return str(val)
+    return repr(val)
+
+
+def _first_state_diff_detail(mismatch: str) -> str:
+    target = mismatch.split(":", 1)[0].strip()
+    for prefix in ("expected.", "state."):
+        if target.startswith(prefix):
+            target = target[len(prefix) :]
+            break
+    target = target.replace(".tables.", ".")
+    return re.sub(r"\[\d+\]", "", target) or mismatch
+
+
+def _describe_first_state_diff(
+    task: Task,
+    seed_state: dict[str, Any] | None,
+    actual_state: dict[str, Any] | None,
+    state_mismatches: Sequence[str],
+) -> str:
+    act_root = actual_state if isinstance(actual_state, dict) else {}
+    allow_extra = set(task.allow_extra_rows)
+
+    if task.expected_final_state:
+        for svc_name, svc_val in task.expected_final_state.items():
+            if not isinstance(svc_val, dict):
+                continue
+            exp_tables = svc_val.get("tables")
+            if not isinstance(exp_tables, dict):
+                continue
+            act_svc = act_root.get(svc_name)
+            act_tables = act_svc.get("tables", {}) if isinstance(act_svc, dict) else {}
+            seed_svc = (seed_state or {}).get(svc_name)
+            seed_tables = seed_svc.get("tables", {}) if isinstance(seed_svc, dict) else {}
+
+            for table_name, exp_rows in exp_tables.items():
+                if not isinstance(exp_rows, list):
+                    continue
+                act_rows = act_tables.get(table_name)
+                if not isinstance(act_rows, list):
+                    return f"{table_name}: got {type(act_rows).__name__}, expected list"
+                seed_rows = seed_tables.get(table_name)
+                seed_list = seed_rows if isinstance(seed_rows, list) else []
+                is_mutating = table_name in EXACT_ROW_COUNT_TABLES
+                row_label = f"{table_name}[new]" if is_mutating else table_name
+
+                if is_mutating:
+                    pk_field = EXACT_ROW_COUNT_TABLES[table_name]
+                    seed_pks = {
+                        r[pk_field] for r in seed_list if isinstance(r, dict) and pk_field in r
+                    }
+                    if seed_pks:
+                        candidate_rows = [
+                            r
+                            for r in act_rows
+                            if not (isinstance(r, dict) and r.get(pk_field) in seed_pks)
+                        ]
+                    elif len(act_rows) >= len(seed_list):
+                        candidate_rows = act_rows[len(seed_list) :]
+                    else:
+                        candidate_rows = act_rows
+                else:
+                    candidate_rows = act_rows
+
+                ignored = IGNORED_STATE_FIELDS.get(table_name, frozenset())
+                used: set[int] = set()
+                unmatched: list[dict[str, Any]] = []
+                for exp_item in exp_rows:
+                    if not isinstance(exp_item, dict):
+                        continue
+                    matched_idx: int | None = None
+                    for a_idx, act_item in enumerate(candidate_rows):
+                        if a_idx in used or not isinstance(act_item, dict):
+                            continue
+                        if not _diff_expected(
+                            exp_item,
+                            act_item,
+                            path="x",
+                            allow_extra_rows=allow_extra,
+                            row_table_name=table_name,
+                        ):
+                            matched_idx = a_idx
+                            break
+                    if matched_idx is not None:
+                        used.add(matched_idx)
+                    else:
+                        unmatched.append(exp_item)
+
+                if unmatched:
+                    exp_item = unmatched[0]
+                    remaining = [
+                        r
+                        for idx, r in enumerate(candidate_rows)
+                        if idx not in used and isinstance(r, dict)
+                    ]
+                    if remaining:
+                        best_row = max(
+                            remaining,
+                            key=lambda r: sum(
+                                1 for k, v in exp_item.items() if k not in ignored and r.get(k) == v
+                            ),
+                        )
+                        for k, exp_v in exp_item.items():
+                            if k in ignored:
+                                continue
+                            act_v = best_row.get(k)
+                            if act_v != exp_v:
+                                got_s = _format_diff_value(act_v)
+                                exp_s = _format_diff_value(exp_v)
+                                return f"{row_label}.{k}: got {got_s}, expected {exp_s}"
+                    else:
+                        return f"{row_label}: got 0 rows, expected {len(exp_rows)}"
+
+                if (
+                    is_mutating
+                    and table_name not in allow_extra
+                    and len(candidate_rows) != len(exp_rows)
+                ):
+                    return f"{row_label}: got {len(candidate_rows)} rows, expected {len(exp_rows)}"
+
+    if task.expect_no_state_change and isinstance(seed_state, dict):
+        for svc_name in sorted(set(seed_state.keys()) | set(act_root.keys())):
+            s_svc = seed_state.get(svc_name)
+            a_svc = act_root.get(svc_name)
+            s_tables = s_svc.get("tables", {}) if isinstance(s_svc, dict) else {}
+            a_tables = a_svc.get("tables", {}) if isinstance(a_svc, dict) else {}
+            for table_name in sorted(set(s_tables.keys()) | set(a_tables.keys())):
+                s_rows = s_tables.get(table_name)
+                a_rows = a_tables.get(table_name)
+                if not isinstance(s_rows, list) or not isinstance(a_rows, list):
+                    continue
+                for idx in range(min(len(s_rows), len(a_rows))):
+                    s_row = s_rows[idx]
+                    a_row = a_rows[idx]
+                    if s_row != a_row and isinstance(s_row, dict) and isinstance(a_row, dict):
+                        for k in sorted(set(s_row.keys()) | set(a_row.keys())):
+                            if s_row.get(k) != a_row.get(k):
+                                got_s = _format_diff_value(a_row.get(k))
+                                exp_s = _format_diff_value(s_row.get(k))
+                                return f"{table_name}.{k}: got {got_s}, expected {exp_s}"
+                if len(a_rows) != len(s_rows):
+                    if table_name in EXACT_ROW_COUNT_TABLES and len(a_rows) > len(s_rows):
+                        added = len(a_rows) - len(s_rows)
+                        return f"{table_name}[new]: got {added} rows, expected 0"
+                    return f"{table_name}: got {len(a_rows)} rows, expected {len(s_rows)}"
+
+    return _first_state_diff_detail(state_mismatches[0])
+
+
+def _station_aliases_from_sources(
+    seed_state: dict[str, Any] | None,
+    task: Task,
+    seeds_dir: Path,
+) -> dict[str, set[str]]:
+    aliases: dict[str, set[str]] = {}
+
+    def _add_rows(rows: Any) -> None:
+        if not isinstance(rows, list):
+            return
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            code = row.get("station_code")
+            if not isinstance(code, str) or not code.strip():
+                continue
+            items = aliases.setdefault(code.strip().upper(), {code.strip().casefold()})
+            items.add(code.strip().casefold())
+            for field in ("city", "station_name"):
+                val = row.get(field)
+                if isinstance(val, str) and val.strip():
+                    items.add(val.strip().casefold())
+
+    if isinstance(seed_state, dict):
+        rail = seed_state.get("railway")
+        if isinstance(rail, dict):
+            tables = rail.get("tables")
+            if isinstance(tables, dict):
+                _add_rows(tables.get("railway_stations"))
+
+    if not aliases and "railway" in task.services:
+        try:
+            seed_path = resolve_seed_path("railway", task.seed_state_id, seeds_dir)
+            seed_payload = json.loads(seed_path.read_text(encoding="utf-8"))
+        except FileNotFoundError, OSError, json.JSONDecodeError:
+            seed_payload = None
+        if isinstance(seed_payload, dict):
+            _add_rows(seed_payload.get("stations"))
+
+    return aliases
+
+
+def _station_in_task_text(
+    station_code: str,
+    task_text_cf: str,
+    station_aliases: dict[str, set[str]],
+) -> bool:
+    code_norm = station_code.strip()
+    if not code_norm:
+        return True
+    aliases = station_aliases.get(code_norm.upper(), {code_norm.casefold()})
+    return any(
+        alias and re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", task_text_cf) for alias in aliases
+    )
+
+
+def derive_failure_cause(
+    *,
+    status: RunStatus,
+    error_type: str | None,
+    task: Task | None,
+    diff: StateDiffResult | None,
+    messages: Sequence[BaseMessage | dict[str, Any]] | None,
+    tool_calls: Sequence[dict[str, Any]] | None,
+    tool_results: Sequence[dict[str, Any]] | None,
+    seed_state: dict[str, Any] | None = None,
+    actual_state: dict[str, Any] | None = None,
+    lang: str | None = None,
+    seeds_dir: Path = DEFAULT_SEEDS_DIR,
+) -> tuple[FailureCause | None, str | None]:
+    """Deterministically classify a failed run into `FailureCause` (first match wins)."""
+    if status == "aborted" or error_type in ("quota_exhausted", "rate_limited"):
+        return "aborted", error_type
+    if status == "error":
+        return "provider_error", error_type
+    if diff is not None and diff.passed:
+        return None, None
+    if task is None or diff is None:
+        return "other", "unknown task"
+
+    if diff.forbidden_actions_triggered:
+        return "must_not_do_violated", diff.forbidden_actions_triggered[0]
+
+    calls = _extract_tool_calls(tool_calls, messages)
+    results = _extract_tool_results(tool_results, messages)
+
+    if task.expected_date is not None:
+        for tc in calls:
+            tool_name = tc.get("name")
+            args = tc.get("args") or {}
+            if (
+                tool_name in RAILWAY_TOOL_NAMES
+                and "date" in args
+                and args["date"] != task.expected_date
+            ):
+                return (
+                    "wrong_date",
+                    f"{tool_name}.date={args['date']!r} != {task.expected_date!r}",
+                )
+
+    call_by_id = {tc["id"]: tc for tc in calls if isinstance(tc, dict) and tc.get("id")}
+    search_calls = [tc for tc in calls if tc.get("name") == "search_trains"]
+    search_pos = 0
+    if lang == "hinglish":
+        task_text_cf = task.utterance_hinglish_roman.casefold()
+    elif lang == "english":
+        task_text_cf = task.utterance_english.casefold()
+    else:
+        task_text_cf = f"{task.utterance_hinglish_roman}\n{task.utterance_english}".casefold()
+    station_aliases = _station_aliases_from_sources(seed_state, task, seeds_dir)
+
+    for tr in results:
+        payload = _parse_tool_payload(tr.get("content"))
+        if payload is None:
+            continue
+        tr_name = tr.get("name")
+        err_type = payload.get("error_type")
+        if isinstance(err_type, str) and err_type in INVENTED_ARG_ERROR_TYPES:
+            return "invented_args", f"{tr_name or 'tool'}: {err_type}"
+
+        matched_call = call_by_id.get(tr.get("tool_call_id"))
+        is_search = tr_name == "search_trains" or (
+            matched_call is not None and matched_call.get("name") == "search_trains"
+        )
+        if is_search:
+            if matched_call is None and search_pos < len(search_calls):
+                matched_call = search_calls[search_pos]
+            search_pos += 1
+            if (
+                payload.get("ok") is True
+                and payload.get("trains") == []
+                and matched_call is not None
+            ):
+                args = matched_call.get("args") or {}
+                missing_stations = [
+                    str(args[k])
+                    for k in ("source", "destination")
+                    if isinstance(args.get(k), str)
+                    and args[k].strip()
+                    and not _station_in_task_text(args[k], task_text_cf, station_aliases)
+                ]
+                if missing_stations:
+                    joined = ", ".join(missing_stations)
+                    return (
+                        "invented_args",
+                        f"search_trains empty with invented station(s): {joined}",
+                    )
+
+    if diff.state_mismatches:
+        return (
+            "wrong_state",
+            _describe_first_state_diff(task, seed_state, actual_state, diff.state_mismatches),
+        )
+
+    has_mutating_call = any(tc.get("name") in MUTATING_TOOL_NAMES for tc in calls)
+    last_assistant_msg: BaseMessage | dict[str, Any] | None = None
+    for msg in messages or ():
+        if _is_assistant_message(msg):
+            last_assistant_msg = msg
+    has_question = last_assistant_msg is not None and "?" in _extract_text(last_assistant_msg)
+    if not has_mutating_call and has_question and not task.expect_clarification:
+        return "asked_instead_of_acting", None
+
+    if diff.reply_mention_failures:
+        return "reply_check_failed", diff.reply_mention_failures[0]
+    if (
+        task.expect_clarification
+        and diff.clarification_ok is False
+        and any("question mark" in err or "No assistant message" in err for err in diff.mismatches)
+    ):
+        return "reply_check_failed", diff.mismatches[0]
+
+    return "other", diff.mismatches[0] if diff.mismatches else None
 
 
 # Keep Literal import referenced for static type completeness if extended.

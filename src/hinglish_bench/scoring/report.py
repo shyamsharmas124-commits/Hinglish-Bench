@@ -16,25 +16,44 @@ from pydantic import BaseModel, Field
 
 from hinglish_bench.harness.fingerprint import DEFAULT_SEEDS_DIR
 from hinglish_bench.harness.trajectory import TrajectoryRecord, load_trajectory
-from hinglish_bench.scoring.state_diff import ScoredRun, ScoreReport, score_trajectory_dir
+from hinglish_bench.scoring.metrics import unbiased_pass_pow_k
+from hinglish_bench.scoring.state_diff import (
+    FAILURE_CAUSES,
+    ScoredRun,
+    ScoreReport,
+    score_trajectory_dir,
+)
 from hinglish_bench.tasks.loader import load_tasks
 
 DEFAULT_BOOTSTRAP_RESAMPLES = 10_000
 DEFAULT_BOOTSTRAP_SEED = 42
 UNDERPOWERED_PAIRED_THRESHOLD = 20
+PASS_POW_K_VALUES = (1, 2, 3)
+
+
+class PassPowKResult(BaseModel):
+    """Unbiased `pass^k` estimate over tasks with at least `k` `ok` runs."""
+
+    k: int
+    n_tasks: int
+    value: float | None = None
 
 
 class LanguageSummary(BaseModel):
-    """Per-language pass@1 rate with task count and 95% bootstrap CI."""
+    """Per-language task pass rate (majority vote), per-run pass rate, and `pass^k`."""
 
     lang: str
     n_tasks: int
     n_passed: int
-    pass_at_1: float | None = None
+    task_pass_rate: float | None = None
     ci_low: float | None = None
     ci_high: float | None = None
     n_ok_runs: int = 0
-    raw_pass_at_1: float | None = None
+    n_passed_runs: int = 0
+    per_run_pass_rate: float | None = None
+    per_run_ci_low: float | None = None
+    per_run_ci_high: float | None = None
+    pass_pow_k: dict[int, PassPowKResult] = Field(default_factory=dict)
 
 
 class PairedStats(BaseModel):
@@ -49,22 +68,50 @@ class PairedStats(BaseModel):
     diff_ci_low: float | None = None
     diff_ci_high: float | None = None
     mcnemar_p_value: float | None = None
+    hinglish_ok_runs: int = 0
+    english_ok_runs: int = 0
+    per_run_hinglish_pass_rate: float | None = None
+    per_run_english_pass_rate: float | None = None
+    per_run_hinglish_minus_english: float | None = None
+    per_run_diff_ci_low: float | None = None
+    per_run_diff_ci_high: float | None = None
     underpowered: bool = False
     warning: str | None = None
 
 
 class CategoryBreakdown(BaseModel):
-    """Per-category pass@1 and paired Hinglish-minus-English difference."""
+    """Per-category task pass rate (majority vote) and paired difference."""
 
     category: str
     hinglish_n: int = 0
     hinglish_passed: int = 0
-    hinglish_pass_at_1: float | None = None
+    hinglish_task_pass_rate: float | None = None
     english_n: int = 0
     english_passed: int = 0
-    english_pass_at_1: float | None = None
+    english_task_pass_rate: float | None = None
     paired_n: int = 0
     hinglish_minus_english: float | None = None
+
+
+class TaskLangOutcome(BaseModel):
+    """Per-language pass/run counts and majority-vote outcome for a single task."""
+
+    ok_passes: int = 0
+    ok_runs: int = 0
+    error_runs: int = 0
+    aborted_runs: int = 0
+    majority_passed: bool | None = None
+    flipping: bool = False
+
+
+class TaskBreakdown(BaseModel):
+    """Per-task Hinglish and English pass/run counts for surfacing flipping tasks."""
+
+    task_id: str
+    category: str
+    hinglish: TaskLangOutcome = Field(default_factory=TaskLangOutcome)
+    english: TaskLangOutcome = Field(default_factory=TaskLangOutcome)
+    flipping: bool = False
 
 
 class ModelReport(BaseModel):
@@ -84,6 +131,8 @@ class ModelReport(BaseModel):
     by_language: dict[str, LanguageSummary] = Field(default_factory=dict)
     paired: PairedStats
     by_category: list[CategoryBreakdown] = Field(default_factory=list)
+    by_task: list[TaskBreakdown] = Field(default_factory=list)
+    failure_causes: dict[str, dict[str, int]] = Field(default_factory=dict)
 
 
 class BenchmarkReport(BaseModel):
@@ -98,7 +147,9 @@ class BenchmarkReport(BaseModel):
     bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED
     collapse_rule: str = (
         "Repeated runs per (model, task, lang) are collapsed by majority vote "
-        "(passes * 2 > total ok runs; ties count as fail)."
+        "(passes * 2 > total ok runs; ties count as fail) for task pass rate (majority vote) "
+        "and McNemar; per-run pass rate, pass^k, and paired per-run difference use ok runs "
+        "with two-stage / task-clustered bootstrap resampling."
     )
     model_ids: list[str] = Field(default_factory=list)
     run_dates: list[str] = Field(default_factory=list)
@@ -139,6 +190,65 @@ def _bootstrap_mean_ci(
     sample_means = arr[indices].mean(axis=1)
     low, high = np.percentile(sample_means, [2.5, 97.5])
     return point, float(low), float(high)
+
+
+def _bootstrap_per_run_ci(
+    task_counts: list[tuple[int, int]],
+    *,
+    n_resamples: int,
+    rng: np.random.Generator,
+) -> tuple[float, float, float]:
+    """Two-stage bootstrap CI: resample tasks, then resample ok runs within each task."""
+    passes_arr = np.asarray([c for c, _ in task_counts], dtype=np.int64)
+    totals_arr = np.asarray([n for _, n in task_counts], dtype=np.int64)
+    total_runs = int(totals_arr.sum())
+    point = float(passes_arr.sum() / total_runs)
+    n_tasks = len(task_counts)
+    if n_tasks == 1 and total_runs == 1:
+        return point, point, point
+    probs_arr = passes_arr / totals_arr
+    task_idx = rng.integers(0, n_tasks, size=(n_resamples, n_tasks))
+    drawn_totals = totals_arr[task_idx]
+    drawn_passes = rng.binomial(drawn_totals, probs_arr[task_idx])
+    sample_rates = drawn_passes.sum(axis=1) / drawn_totals.sum(axis=1)
+    low, high = np.percentile(sample_rates, [2.5, 97.5])
+    return point, float(low), float(high)
+
+
+def _bootstrap_paired_per_run_diff_ci(
+    paired_counts: list[tuple[tuple[int, int], tuple[int, int]]],
+    *,
+    n_resamples: int,
+    rng: np.random.Generator,
+) -> tuple[float, float, float, float, float]:
+    """Task-clustered two-stage bootstrap CI for paired (Hinglish - English) per-run diff."""
+    hi_passes = np.asarray([hi[0] for hi, _ in paired_counts], dtype=np.int64)
+    hi_totals = np.asarray([hi[1] for hi, _ in paired_counts], dtype=np.int64)
+    en_passes = np.asarray([en[0] for _, en in paired_counts], dtype=np.int64)
+    en_totals = np.asarray([en[1] for _, en in paired_counts], dtype=np.int64)
+
+    hi_rate = float(hi_passes.sum() / hi_totals.sum())
+    en_rate = float(en_passes.sum() / en_totals.sum())
+    point_diff = hi_rate - en_rate
+
+    n_paired = len(paired_counts)
+    if n_paired == 1 and int(hi_totals[0]) == 1 and int(en_totals[0]) == 1:
+        return hi_rate, en_rate, point_diff, point_diff, point_diff
+
+    hi_probs = hi_passes / hi_totals
+    en_probs = en_passes / en_totals
+    task_idx = rng.integers(0, n_paired, size=(n_resamples, n_paired))
+
+    drawn_hi_totals = hi_totals[task_idx]
+    drawn_en_totals = en_totals[task_idx]
+    drawn_hi_passes = rng.binomial(drawn_hi_totals, hi_probs[task_idx])
+    drawn_en_passes = rng.binomial(drawn_en_totals, en_probs[task_idx])
+
+    sample_hi = drawn_hi_passes.sum(axis=1) / drawn_hi_totals.sum(axis=1)
+    sample_en = drawn_en_passes.sum(axis=1) / drawn_en_totals.sum(axis=1)
+    sample_diffs = sample_hi - sample_en
+    low, high = np.percentile(sample_diffs, [2.5, 97.5])
+    return hi_rate, en_rate, point_diff, float(low), float(high)
 
 
 def _majority_vote(outcomes: list[bool]) -> bool:
@@ -209,25 +319,37 @@ def _build_model_report(
 
     # Only include tasks known in task_file for task/paired/category analysis.
     runs_by_lang_task: dict[str, dict[str, list[bool]]] = defaultdict(lambda: defaultdict(list))
-    raw_runs_by_lang: dict[str, list[bool]] = defaultdict(list)
+    err_by_lang_task: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    aborted_by_lang_task: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    observed_tasks: set[str] = set()
     for item in ok_scored:
         if item.task_id not in categories_by_task:
             continue
         runs_by_lang_task[item.lang][item.task_id].append(item.passed)
-        raw_runs_by_lang[item.lang].append(item.passed)
+        observed_tasks.add(item.task_id)
+    for item in err_scored:
+        if item.task_id in categories_by_task:
+            err_by_lang_task[item.lang][item.task_id] += 1
+            observed_tasks.add(item.task_id)
+    for item in aborted_scored:
+        if item.task_id in categories_by_task:
+            aborted_by_lang_task[item.lang][item.task_id] += 1
+            observed_tasks.add(item.task_id)
 
     collapsed: dict[str, dict[str, bool]] = {}
+    task_counts_by_lang: dict[str, dict[str, tuple[int, int]]] = {}
     for lang, task_map in runs_by_lang_task.items():
-        collapsed[lang] = {
-            task_id: _majority_vote(outcomes) for task_id, outcomes in sorted(task_map.items())
-        }
+        collapsed[lang] = {}
+        task_counts_by_lang[lang] = {}
+        for task_id, outcomes in sorted(task_map.items()):
+            collapsed[lang][task_id] = _majority_vote(outcomes)
+            task_counts_by_lang[lang][task_id] = (sum(1 for ok in outcomes if ok), len(outcomes))
 
     by_language: dict[str, LanguageSummary] = {}
     for lang in ("hinglish", "english", *sorted(collapsed.keys())):
         if lang in by_language:
             continue
         task_results = collapsed.get(lang, {})
-        raw_list = raw_runs_by_lang.get(lang, [])
         if not task_results:
             continue
         vals = [int(passed) for passed in task_results.values()]
@@ -236,20 +358,40 @@ def _build_model_report(
             n_resamples=bootstrap_resamples,
             rng=rng,
         )
-        raw_rate = sum(1 for p in raw_list if p) / len(raw_list) if raw_list else None
+        lang_counts = list(task_counts_by_lang[lang].values())
+        per_run_rate, per_run_low, per_run_high = _bootstrap_per_run_ci(
+            lang_counts,
+            n_resamples=bootstrap_resamples,
+            rng=rng,
+        )
+        pass_pow_k_map: dict[int, PassPowKResult] = {}
+        for k in PASS_POW_K_VALUES:
+            pk_val, pk_n = unbiased_pass_pow_k(lang_counts, k)
+            pass_pow_k_map[k] = PassPowKResult(
+                k=k,
+                n_tasks=pk_n,
+                value=round(pk_val, 4) if pk_val is not None else None,
+            )
+
         by_language[lang] = LanguageSummary(
             lang=lang,
             n_tasks=len(vals),
             n_passed=sum(vals),
-            pass_at_1=round(rate, 4),
+            task_pass_rate=round(rate, 4),
             ci_low=round(ci_low, 4),
             ci_high=round(ci_high, 4),
-            n_ok_runs=len(raw_list),
-            raw_pass_at_1=round(raw_rate, 4) if raw_rate is not None else None,
+            n_ok_runs=sum(n for _, n in lang_counts),
+            n_passed_runs=sum(c for c, _ in lang_counts),
+            per_run_pass_rate=round(per_run_rate, 4),
+            per_run_ci_low=round(per_run_low, 4),
+            per_run_ci_high=round(per_run_high, 4),
+            pass_pow_k=pass_pow_k_map,
         )
 
     hi_map = collapsed.get("hinglish", {})
     en_map = collapsed.get("english", {})
+    hi_counts_map = task_counts_by_lang.get("hinglish", {})
+    en_counts_map = task_counts_by_lang.get("english", {})
     paired_task_ids = sorted(set(hi_map.keys()) & set(en_map.keys()))
 
     both_pass = 0
@@ -257,10 +399,12 @@ def _build_model_report(
     hinglish_only = 0
     neither = 0
     diffs: list[int] = []
+    paired_run_counts: list[tuple[tuple[int, int], tuple[int, int]]] = []
     for task_id in paired_task_ids:
         hi_ok = hi_map[task_id]
         en_ok = en_map[task_id]
         diffs.append(int(hi_ok) - int(en_ok))
+        paired_run_counts.append((hi_counts_map[task_id], en_counts_map[task_id]))
         if hi_ok and en_ok:
             both_pass += 1
         elif en_ok and not hi_ok:
@@ -294,6 +438,17 @@ def _build_model_report(
             n_resamples=bootstrap_resamples,
             rng=rng,
         )
+        (
+            pr_hi_rate,
+            pr_en_rate,
+            pr_diff_point,
+            pr_diff_low,
+            pr_diff_high,
+        ) = _bootstrap_paired_per_run_diff_ci(
+            paired_run_counts,
+            n_resamples=bootstrap_resamples,
+            rng=rng,
+        )
         discordant = hinglish_only + english_only
         if discordant == 0:
             p_val = 1.0
@@ -315,6 +470,13 @@ def _build_model_report(
             diff_ci_low=round(diff_low, 4),
             diff_ci_high=round(diff_high, 4),
             mcnemar_p_value=round(p_val, 6),
+            hinglish_ok_runs=sum(hi[1] for hi, _ in paired_run_counts),
+            english_ok_runs=sum(en[1] for _, en in paired_run_counts),
+            per_run_hinglish_pass_rate=round(pr_hi_rate, 4),
+            per_run_english_pass_rate=round(pr_en_rate, 4),
+            per_run_hinglish_minus_english=round(pr_diff_point, 4),
+            per_run_diff_ci_low=round(pr_diff_low, 4),
+            per_run_diff_ci_high=round(pr_diff_high, 4),
             underpowered=underpowered,
             warning=warning_msg,
         )
@@ -347,14 +509,65 @@ def _build_model_report(
                 category=category,
                 hinglish_n=len(hi_tasks),
                 hinglish_passed=hi_passed,
-                hinglish_pass_at_1=hi_rate,
+                hinglish_task_pass_rate=hi_rate,
                 english_n=len(en_tasks),
                 english_passed=en_passed,
-                english_pass_at_1=en_rate,
+                english_task_pass_rate=en_rate,
                 paired_n=len(cat_paired),
                 hinglish_minus_english=cat_diff,
             )
         )
+
+    def _task_lang_outcome(lang_name: str, task_id: str) -> TaskLangOutcome:
+        ok_passes, ok_runs = task_counts_by_lang.get(lang_name, {}).get(task_id, (0, 0))
+        majority_passed = collapsed.get(lang_name, {}).get(task_id) if ok_runs > 0 else None
+        return TaskLangOutcome(
+            ok_passes=ok_passes,
+            ok_runs=ok_runs,
+            error_runs=err_by_lang_task[lang_name].get(task_id, 0),
+            aborted_runs=aborted_by_lang_task[lang_name].get(task_id, 0),
+            majority_passed=majority_passed,
+            flipping=0 < ok_passes < ok_runs,
+        )
+
+    by_task: list[TaskBreakdown] = []
+    for task_id in sorted(observed_tasks):
+        hi_outcome = _task_lang_outcome("hinglish", task_id)
+        en_outcome = _task_lang_outcome("english", task_id)
+        by_task.append(
+            TaskBreakdown(
+                task_id=task_id,
+                category=categories_by_task[task_id],
+                hinglish=hi_outcome,
+                english=en_outcome,
+                flipping=hi_outcome.flipping or en_outcome.flipping,
+            )
+        )
+
+    raw_cause_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for item in (*ok_scored, *err_scored, *aborted_scored):
+        if item.passed:
+            continue
+        cause = item.failure_cause or (
+            "aborted"
+            if item.status == "aborted"
+            else ("provider_error" if item.status == "error" else "other")
+        )
+        raw_cause_counts[item.lang][cause] += 1
+
+    failure_causes: dict[str, dict[str, int]] = {}
+    for lang_name in ("hinglish", "english", *sorted(raw_cause_counts.keys())):
+        if lang_name in failure_causes or lang_name not in raw_cause_counts:
+            continue
+        counts_map = raw_cause_counts[lang_name]
+        ordered: dict[str, int] = {
+            cause: counts_map[cause] for cause in FAILURE_CAUSES if counts_map.get(cause, 0) > 0
+        }
+        for extra_cause in sorted(set(counts_map.keys()) - set(FAILURE_CAUSES)):
+            if counts_map[extra_cause] > 0:
+                ordered[extra_cause] = counts_map[extra_cause]
+        if ordered:
+            failure_causes[lang_name] = ordered
 
     return ModelReport(
         model_id=model_id,
@@ -371,6 +584,8 @@ def _build_model_report(
         by_language=by_language,
         paired=paired_stats,
         by_category=by_category,
+        by_task=by_task,
+        failure_causes=failure_causes,
     )
 
 
@@ -435,6 +650,35 @@ def generate_report(
     )
 
 
+def _format_task_lang_cell(outcome: TaskLangOutcome) -> str:
+    if outcome.ok_runs == 0 and outcome.error_runs == 0 and outcome.aborted_runs == 0:
+        return "-"
+    notes: list[str] = []
+    if outcome.error_runs:
+        notes.append(f"{outcome.error_runs} err")
+    if outcome.aborted_runs:
+        notes.append(f"{outcome.aborted_runs} aborted")
+    base = f"{outcome.ok_passes}/{outcome.ok_runs}"
+    if not notes:
+        return base
+    prefix = "" if outcome.ok_runs == 0 else "+"
+    return f"{base} ({prefix}{', '.join(notes)})"
+
+
+def _format_majority_cell(majority_passed: bool | None) -> str:
+    if majority_passed is None:
+        return "n/a"
+    return "PASS" if majority_passed else "FAIL"
+
+
+def _format_pass_pow_k_cell(summary: LanguageSummary, k: int) -> str:
+    entry = summary.pass_pow_k.get(k)
+    if entry is None or entry.value is None:
+        n_tasks = entry.n_tasks if entry is not None else 0
+        return f"n/a (n={n_tasks})"
+    return f"{entry.value:.3f} (n={entry.n_tasks})"
+
+
 def format_report_markdown(report: BenchmarkReport) -> str:
     """Render a `BenchmarkReport` as concise, reproducible Markdown."""
     lines: list[str] = ["# hinglish-bench Report", ""]
@@ -479,14 +723,19 @@ def format_report_markdown(report: BenchmarkReport) -> str:
         lines.append(f"- **Cost total:** {model.cost_display}")
         lines.append("")
 
-        lines.append("### pass@1 by Language (95% Bootstrap CI)")
+        lines.append("### Task pass rate (majority vote) by Language (95% Bootstrap CI)")
         if not model.by_language:
             lines.append("_(no ok runs)_")
         else:
-            lines.append("| Language | n (tasks) | Passed | pass@1 | 95% Bootstrap CI | ok runs |")
+            lines.append(
+                "| Language | n (tasks) | Passed | Task pass rate (majority vote) | "
+                "95% Bootstrap CI | ok runs |"
+            )
             lines.append("|---|---:|---:|---:|---:|---:|")
             for lang_name, summary in model.by_language.items():
-                rate_s = f"{summary.pass_at_1:.3f}" if summary.pass_at_1 is not None else "n/a"
+                rate_s = (
+                    f"{summary.task_pass_rate:.3f}" if summary.task_pass_rate is not None else "n/a"
+                )
                 ci_s = (
                     f"[{summary.ci_low:.3f}, {summary.ci_high:.3f}]"
                     if summary.ci_low is not None and summary.ci_high is not None
@@ -498,11 +747,52 @@ def format_report_markdown(report: BenchmarkReport) -> str:
                 )
         lines.append("")
 
+        lines.append(
+            "### Per-Run Pass Rate (All ok Runs, 95% Two-Stage Bootstrap CI: tasks, then runs)"
+        )
+        if not model.by_language:
+            lines.append("_(no ok runs)_")
+        else:
+            lines.append(
+                "| Language | n (tasks) | Passed / ok runs | Per-run pass rate | 95% Bootstrap CI |"
+            )
+            lines.append("|---|---:|---:|---:|---:|")
+            for lang_name, summary in model.by_language.items():
+                pr_s = (
+                    f"{summary.per_run_pass_rate:.3f}"
+                    if summary.per_run_pass_rate is not None
+                    else "n/a"
+                )
+                pr_ci_s = (
+                    f"[{summary.per_run_ci_low:.3f}, {summary.per_run_ci_high:.3f}]"
+                    if summary.per_run_ci_low is not None and summary.per_run_ci_high is not None
+                    else "n/a"
+                )
+                lines.append(
+                    f"| {lang_name} | {summary.n_tasks} | "
+                    f"{summary.n_passed_runs}/{summary.n_ok_runs} | {pr_s} | {pr_ci_s} |"
+                )
+        lines.append("")
+
+        lines.append("### pass^k by Language (Unbiased Estimator over Tasks with >= k ok Runs)")
+        if not model.by_language:
+            lines.append("_(no ok runs)_")
+        else:
+            lines.append("| Language | pass^1 | pass^2 | pass^3 |")
+            lines.append("|---|---:|---:|---:|")
+            for lang_name, summary in model.by_language.items():
+                pk1 = _format_pass_pow_k_cell(summary, 1)
+                pk2 = _format_pass_pow_k_cell(summary, 2)
+                pk3 = _format_pass_pow_k_cell(summary, 3)
+                lines.append(f"| {lang_name} | {pk1} | {pk2} | {pk3} |")
+        lines.append("")
+
         lines.append("### Paired Hinglish vs English (tasks with ok runs in both languages)")
         p = model.paired
         if p.warning:
             lines.append(f"> **Warning:** {p.warning}")
             lines.append("")
+        lines.append("#### Majority-Vote Collapse (Exact McNemar)")
         lines.append(
             "| Paired n | Both pass | English only | Hinglish only | Neither | "
             "Hinglish - English | 95% Bootstrap CI | Exact McNemar p-value |"
@@ -528,21 +818,61 @@ def format_report_markdown(report: BenchmarkReport) -> str:
             )
         lines.append("")
 
-        lines.append("### Per-Category Breakdown")
+        lines.append("#### Paired Per-Run Difference (Task-Clustered Bootstrap CI)")
+        lines.append(
+            "| Paired n (tasks) | Hinglish ok runs | English ok runs | "
+            "Hinglish per-run | English per-run | Hinglish - English (per-run) | "
+            "95% Task-Clustered Bootstrap CI |"
+        )
+        lines.append("|---:|---:|---:|---:|---:|---:|---:|")
+        if p.n_paired == 0:
+            lines.append("| 0 | 0 | 0 | n/a | n/a | n/a | n/a |")
+        else:
+            pr_hi_s = (
+                f"{p.per_run_hinglish_pass_rate:.3f}"
+                if p.per_run_hinglish_pass_rate is not None
+                else "n/a"
+            )
+            pr_en_s = (
+                f"{p.per_run_english_pass_rate:.3f}"
+                if p.per_run_english_pass_rate is not None
+                else "n/a"
+            )
+            pr_diff_s = (
+                f"{p.per_run_hinglish_minus_english:+.3f}"
+                if p.per_run_hinglish_minus_english is not None
+                else "n/a"
+            )
+            pr_ci_s = (
+                f"[{p.per_run_diff_ci_low:+.3f}, {p.per_run_diff_ci_high:+.3f}]"
+                if p.per_run_diff_ci_low is not None and p.per_run_diff_ci_high is not None
+                else "n/a"
+            )
+            lines.append(
+                f"| {p.n_paired} | {p.hinglish_ok_runs} | {p.english_ok_runs} | "
+                f"{pr_hi_s} | {pr_en_s} | {pr_diff_s} | {pr_ci_s} |"
+            )
+        lines.append("")
+
+        lines.append("### Per-Category Breakdown (Majority Vote)")
         if not model.by_category:
             lines.append("_(no categorized ok runs)_")
         else:
             lines.append(
-                "| Category | Hinglish n | Hinglish pass@1 | English n | English pass@1 | "
-                "Paired n | Hinglish - English |"
+                "| Category | Hinglish n | Hinglish task pass rate | English n | "
+                "English task pass rate | Paired n | Hinglish - English |"
             )
             lines.append("|---|---:|---:|---:|---:|---:|---:|")
             for cat in model.by_category:
                 hi_r = (
-                    f"{cat.hinglish_pass_at_1:.3f}" if cat.hinglish_pass_at_1 is not None else "n/a"
+                    f"{cat.hinglish_task_pass_rate:.3f}"
+                    if cat.hinglish_task_pass_rate is not None
+                    else "n/a"
                 )
                 en_r = (
-                    f"{cat.english_pass_at_1:.3f}" if cat.english_pass_at_1 is not None else "n/a"
+                    f"{cat.english_task_pass_rate:.3f}"
+                    if cat.english_task_pass_rate is not None
+                    else "n/a"
                 )
                 cat_d = (
                     f"{cat.hinglish_minus_english:+.3f}"
@@ -553,6 +883,66 @@ def format_report_markdown(report: BenchmarkReport) -> str:
                     f"| {cat.category} | {cat.hinglish_n} | {hi_r} | "
                     f"{cat.english_n} | {en_r} | {cat.paired_n} | {cat_d} |"
                 )
+        lines.append("")
+
+        lines.append("### Per-Task Breakdown (Passes / ok Runs)")
+        if not model.by_task:
+            lines.append("_(no task runs)_")
+        else:
+            lines.append(
+                "| Task | Category | Hinglish (pass/ok) | Hinglish majority | "
+                "English (pass/ok) | English majority | Flipping |"
+            )
+            lines.append("|---|---|---|---|---|---|---|")
+            for task_row in model.by_task:
+                hi_cell = _format_task_lang_cell(task_row.hinglish)
+                hi_maj = _format_majority_cell(task_row.hinglish.majority_passed)
+                en_cell = _format_task_lang_cell(task_row.english)
+                en_maj = _format_majority_cell(task_row.english.majority_passed)
+                flip_parts: list[str] = []
+                if task_row.hinglish.flipping:
+                    flip_parts.append("hinglish")
+                if task_row.english.flipping:
+                    flip_parts.append("english")
+                flip_cell = ", ".join(flip_parts) if flip_parts else "-"
+                lines.append(
+                    f"| {task_row.task_id} | {task_row.category} | {hi_cell} | {hi_maj} | "
+                    f"{en_cell} | {en_maj} | {flip_cell} |"
+                )
+        lines.append("")
+
+        lines.append("### Failure-Cause Counts by Language")
+        if not model.failure_causes:
+            lines.append("_(no failed, errored, or aborted runs)_")
+        else:
+            langs_order: list[str] = []
+            for lang_name in (
+                "hinglish",
+                "english",
+                *sorted(model.by_language.keys() | model.failure_causes.keys()),
+            ):
+                if lang_name not in langs_order and (
+                    lang_name in model.by_language or lang_name in model.failure_causes
+                ):
+                    langs_order.append(lang_name)
+
+            seen_causes: set[str] = {
+                cause for cmap in model.failure_causes.values() for cause in cmap
+            }
+            ordered_causes: list[str] = [c for c in FAILURE_CAUSES if c in seen_causes]
+            ordered_causes.extend(sorted(seen_causes - set(FAILURE_CAUSES)))
+
+            header_cols = " | ".join(langs_order)
+            align_cols = "|".join("---:" for _ in langs_order)
+            lines.append(f"| Failure cause | {header_cols} | Total |")
+            lines.append(f"|---|{align_cols}|---:|")
+            for cause in ordered_causes:
+                row_counts = [
+                    model.failure_causes.get(lang_n, {}).get(cause, 0) for lang_n in langs_order
+                ]
+                row_total = sum(row_counts)
+                counts_str = " | ".join(str(c) for c in row_counts)
+                lines.append(f"| {cause} | {counts_str} | {row_total} |")
         lines.append("")
 
     return "\n".join(lines)
