@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import io
@@ -1080,10 +1081,8 @@ def serve_dashboard(host: str = "127.0.0.1", port: int = 8787) -> None:
         print("\nStopping dashboard.")
     finally:
         if manager.run_snapshot().get("status") in {"running", "paused"}:
-            try:
+            with contextlib.suppress(RuntimeError):
                 manager.control_run("cancel")
-            except RuntimeError:
-                pass
         if manager._thread is not None:
             manager._thread.join(timeout=10)
         server.server_close()
