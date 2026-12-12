@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel
 
+from hinglish_bench import __version__
 from hinglish_bench.config import BenchmarkConfig
-from hinglish_bench.harness.fingerprint import compute_run_fingerprint, resolve_seed_path
+from hinglish_bench.harness.control import RunControl
+from hinglish_bench.harness.fingerprint import (
+    compute_run_fingerprint,
+    compute_source_hash,
+    resolve_seed_path,
+)
 from hinglish_bench.harness.graph import (
     AgentState,
     RequestPacer,
@@ -39,17 +48,31 @@ from hinglish_bench.scoring.state_diff import ScoredRun, compare_state
 from hinglish_bench.services.base import MockService
 from hinglish_bench.services.railway.db import RailwayService
 from hinglish_bench.services.upi.db import UpiService
-from hinglish_bench.tasks.loader import load_tasks
+from hinglish_bench.tasks.loader import load_tasks, validate_tasks_file
 from hinglish_bench.tasks.schema import MUTATING_TOOL_NAMES, ServiceName, Task
 
 ModelFactory = Callable[[str, BenchmarkConfig], BaseChatModel]
+ProgressCallback = Callable[[dict[str, Any]], None]
 
 
 def _sanitize_model_id(model_name: str) -> str:
-    return model_name.replace("/", "__").replace(":", "_").replace(" ", "_")
+    readable = re.sub(r"[^A-Za-z0-9._-]+", "_", model_name).strip("._-")[:72] or "model"
+    needs_disambiguation = readable != model_name or "__" in model_name
+    if not needs_disambiguation:
+        return readable
+    suffix = hashlib.sha256(model_name.encode("utf-8")).hexdigest()[:12]
+    return f"{readable}__{suffix}"
 
 
-def _has_matching_ok_trajectory(traj_path: Path, expected_fingerprint: str) -> bool:
+def _has_matching_ok_trajectory(
+    traj_path: Path,
+    expected_fingerprint: str,
+    *,
+    model_name: str,
+    task_id: str,
+    lang: Language,
+    run_index: int,
+) -> bool:
     """Return True when `traj_path` has `status='ok'` and matches `expected_fingerprint`."""
     if not traj_path.exists():
         return False
@@ -61,6 +84,10 @@ def _has_matching_ok_trajectory(traj_path: Path, expected_fingerprint: str) -> b
         bool(records)
         and records[-1].status == "ok"
         and records[-1].run_fingerprint == expected_fingerprint
+        and records[-1].model_id == model_name
+        and records[-1].task_id == task_id
+        and records[-1].lang == lang
+        and records[-1].run_index == run_index
     )
 
 
@@ -76,7 +103,9 @@ def _create_services(
     services: dict[str, MockService] = {}
     for service_name in task.services:
         svc = factories[service_name](db_path=db_dir / f"{service_name}.sqlite")
-        seed_path = resolve_seed_path(service_name, task.seed_state_id, seeds_dir)
+        seed_path = resolve_seed_path(
+            service_name, task.seed_id_for_service(service_name), seeds_dir
+        )
         svc.reset_from_seed(seed_path)
         services[service_name] = svc
     return services
@@ -147,13 +176,24 @@ def run_benchmark(
     status_callback: Callable[[str], None] | None = None,
     skip_existing: bool = False,
     pacer: RequestPacer | None = None,
+    progress_callback: ProgressCallback | None = None,
+    control: RunControl | None = None,
 ) -> list[Path]:
     """Run all tasks in `task_file` and write one trajectory JSONL + state dump per run."""
     if runs < 1:
         raise ValueError(f"runs must be >= 1, got {runs}")
 
     cfg = config or BenchmarkConfig.from_env()
-    tasks = load_tasks(task_file)
+    tasks = load_tasks(task_file, skip_templates_in_pilot=True)
+    if any(task.id.startswith("tmpl-") for task in tasks):
+        raise ValueError("Datasets containing template examples are not runnable")
+    validation_count, validation_errors = validate_tasks_file(task_file, seeds_dir=seeds_dir)
+    if validation_errors:
+        raise ValueError("Task preflight failed:\n" + "\n".join(validation_errors))
+    if validation_count != len(tasks):
+        raise ValueError(
+            f"Task preflight count mismatch: loaded {len(tasks)}, validated {validation_count}"
+        )
     factory = model_factory or create_chat_model
     initial_temp_applied = True
     try:
@@ -172,7 +212,8 @@ def run_benchmark(
     consecutive_errors = 0
     circuit_broken = False
     emit = status_callback or print
-    model_params = cfg.extra_params_for_model(model_name)
+    model_params = _redact_public_value(cfg.extra_params_for_model(model_name))
+    run_config = _public_run_config(model_name, cfg)
     cost_note = cost_note_for_model(model_name)
     active_pacer = (
         pacer
@@ -180,27 +221,73 @@ def run_benchmark(
         else RequestPacer(max_requests_per_minute=cfg.max_requests_per_minute)
     )
 
-    for task in tasks:
-        utterance = task.utterance_hinglish_roman if lang == "hinglish" else task.utterance_english
+    completed_items = 0
+    planned_items = len(tasks) * runs
+    budget_exceeded = False
+    for task_index, task in enumerate(tasks, start=1):
+        if budget_exceeded:
+            break
+        if control is not None and not control.checkpoint():
+            emit("Run cancelled; remaining tasks were not started.")
+            break
+        utterances = [
+            task.utterance_hinglish_roman if lang == "hinglish" else task.utterance_english
+        ]
+        utterances.extend(
+            turn.utterance_hinglish_roman if lang == "hinglish" else turn.utterance_english
+            for turn in task.follow_up_turns
+        )
         task_fingerprint = compute_run_fingerprint(
             task,
             seeds_dir=seeds_dir,
             temperature=cfg.temperature,
             model_params=model_params,
+            run_config=run_config,
         )
         for run_index in range(runs):
+            if budget_exceeded:
+                break
+            if control is not None and not control.checkpoint():
+                emit("Run cancelled; remaining runs were not started.")
+                break
+            completed_items += 1
+            progress_event = {
+                "event": "run_started",
+                "completed": completed_items - 1,
+                "total": planned_items,
+                "task_index": task_index,
+                "task_count": len(tasks),
+                "task_id": task.id,
+                "run_index": run_index,
+                "model_id": model_name,
+                "lang": lang,
+            }
+            if progress_callback is not None:
+                progress_callback(progress_event)
+            emit(
+                f"[{task_index}/{len(tasks)}] Starting task={task.id} "
+                f"lang={lang} run={run_index + 1}/{runs}"
+            )
             stem = f"{safe_model}__{task.id}__{lang}__run{run_index}"
             traj_path = output_dir / f"{stem}.jsonl"
             state_path = output_dir / f"{stem}.state.json"
+            if not traj_path.resolve().is_relative_to(output_dir.resolve()):
+                raise ValueError(f"Generated trajectory path escapes output directory: {traj_path}")
 
-            if skip_existing and _has_matching_ok_trajectory(traj_path, task_fingerprint):
+            if skip_existing and _has_matching_ok_trajectory(
+                traj_path,
+                task_fingerprint,
+                model_name=model_name,
+                task_id=task.id,
+                lang=lang,
+                run_index=run_index,
+            ):
                 emit(f"Skipping existing ok trajectory: {traj_path}")
+                if progress_callback is not None:
+                    progress_callback(
+                        {**progress_event, "event": "run_skipped", "completed": completed_items}
+                    )
                 continue
-
-            if cumulative_cost > cfg.budget_cap_usd:
-                raise RuntimeError(
-                    f"Budget cap exceeded (${cumulative_cost:.4f} > ${cfg.budget_cap_usd:.4f})"
-                )
 
             if circuit_broken:
                 with tempfile.TemporaryDirectory() as tmp_dir:
@@ -213,7 +300,12 @@ def run_benchmark(
                     finally:
                         for svc in services.values():
                             svc.dispose()
-                aborted_cost, cost_known = estimate_cost_usd(model_name, 0, 0)
+                aborted_cost, cost_known = estimate_cost_usd(
+                    model_name,
+                    0,
+                    0,
+                    pricing_overrides=cfg.model_pricing_usd_per_1m,
+                )
                 record = TrajectoryRecord(
                     model_id=model_name,
                     task_id=task.id,
@@ -225,12 +317,16 @@ def run_benchmark(
                     error_message="aborted: circuit breaker",
                     messages=[
                         _serialize_message(SystemMessage(content=aborted_sys_prompt)),
-                        _serialize_message(HumanMessage(content=utterance)),
+                        *[
+                            _serialize_message(HumanMessage(content=text))
+                            for text in utterances
+                        ],
                     ],
                     cost_usd=aborted_cost,
                     cost_known=cost_known,
                     cost_note=cost_note,
                     model_params=model_params,
+                    run_config=run_config,
                     temperature_applied=initial_temp_applied,
                     terminated_reason="circuit_breaker",
                 )
@@ -239,12 +335,24 @@ def run_benchmark(
                     task_id=task.id,
                     lang=lang,
                     run_index=run_index,
+                    run_fingerprint=task_fingerprint,
                     seed_state=seed_state,
                     final_state=seed_state,
                 )
                 write_trajectory(record, traj_path, overwrite=True)
                 write_state_dump(state_record, state_path)
                 written_paths.append(traj_path)
+                if progress_callback is not None:
+                    progress_callback(
+                        {
+                            **progress_event,
+                            "event": "run_completed",
+                            "completed": completed_items,
+                            "status": "aborted",
+                            "output_path": str(traj_path),
+                            "known_cost_usd": cumulative_cost,
+                        }
+                    )
                 continue
 
             with tempfile.TemporaryDirectory() as tmp_dir:
@@ -256,6 +364,7 @@ def run_benchmark(
                         tools.extend(svc.get_tools())
                     primary_clock = next(iter(services.values())).clock
                     system_prompt = build_system_prompt(primary_clock)
+                    progress_turn = {"turn_index": 1, "turn_count": len(utterances)}
                     graph = build_agent_graph(
                         model=model,
                         tools=tools,
@@ -268,28 +377,74 @@ def run_benchmark(
                         rate_limit_max_wait_seconds=cfg.rate_limit_max_wait_seconds,
                         max_requests_per_minute=cfg.max_requests_per_minute,
                         pacer=active_pacer,
+                        control=control,
+                        progress_callback=(
+                            (
+                                lambda event: progress_callback(
+                                    {**progress_event, **progress_turn, **event}
+                                )
+                            )
+                            if progress_callback is not None
+                            else None
+                        ),
                     )
 
                     start = time.perf_counter()
-                    final_graph_state = graph.invoke(
-                        AgentState(
+                    graph_state = AgentState(
+                        messages=[
+                            SystemMessage(content=system_prompt),
+                            HumanMessage(content=utterances[0]),
+                        ],
+                        step_count=0,
+                        max_steps=cfg.max_steps,
+                        temperature_applied=initial_temp_applied,
+                        terminated_reason=None,
+                    )
+                    final_graph_state: dict[str, Any] = graph.invoke(graph_state)
+                    for turn_index, follow_up in enumerate(utterances[1:], start=2):
+                        if (
+                            final_graph_state.get("status", "ok") != "ok"
+                            or final_graph_state.get("terminated_reason")
+                            == "max_steps_reached"
+                        ):
+                            break
+                        progress_turn["turn_index"] = turn_index
+                        graph_state = AgentState(
                             messages=[
-                                SystemMessage(content=system_prompt),
-                                HumanMessage(content=utterance),
+                                *final_graph_state["messages"],
+                                HumanMessage(content=follow_up),
                             ],
-                            step_count=0,
+                            step_count=int(final_graph_state.get("step_count", 0)),
                             max_steps=cfg.max_steps,
-                            temperature_applied=initial_temp_applied,
+                            temperature_applied=bool(
+                                final_graph_state.get("temperature_applied", True)
+                            ),
+                            status="ok",
+                            model_calls=list(final_graph_state.get("model_calls", [])),
+                            model_seconds=float(final_graph_state.get("model_seconds", 0.0)),
+                            retry_count=int(final_graph_state.get("retry_count", 0)),
+                            wait_seconds=float(final_graph_state.get("wait_seconds", 0.0)),
+                            retry_wait_seconds=float(
+                                final_graph_state.get("retry_wait_seconds", 0.0)
+                            ),
+                            pacing_wait_seconds=float(
+                                final_graph_state.get("pacing_wait_seconds", 0.0)
+                            ),
                             terminated_reason=None,
                         )
-                    )
+                        final_graph_state = graph.invoke(graph_state)
                     latency = time.perf_counter() - start
 
                     messages: list[BaseMessage] = list(final_graph_state["messages"])
                     tool_calls, tool_results, in_tok, out_tok, tot_tok = (
                         _extract_trajectory_details(messages)
                     )
-                    cost_usd, cost_known = estimate_cost_usd(model_name, in_tok, out_tok)
+                    cost_usd, cost_known = estimate_cost_usd(
+                        model_name,
+                        in_tok,
+                        out_tok,
+                        pricing_overrides=cfg.model_pricing_usd_per_1m,
+                    )
                     if cost_usd is not None:
                         cumulative_cost += cost_usd
                     temp_applied = bool(final_graph_state.get("temperature_applied", True))
@@ -300,6 +455,10 @@ def run_benchmark(
                     model_seconds = float(final_graph_state.get("model_seconds", 0.0))
                     retry_count = int(final_graph_state.get("retry_count", 0))
                     wait_seconds = float(final_graph_state.get("wait_seconds", 0.0))
+                    retry_wait_seconds = float(
+                        final_graph_state.get("retry_wait_seconds", wait_seconds)
+                    )
+                    pacing_wait_seconds = float(final_graph_state.get("pacing_wait_seconds", 0.0))
 
                     final_state = {name: svc.dump_state() for name, svc in services.items()}
                 finally:
@@ -326,10 +485,13 @@ def run_benchmark(
                 model_seconds=round(model_seconds, 4),
                 retry_count=retry_count,
                 wait_seconds=round(wait_seconds, 4),
+                retry_wait_seconds=round(retry_wait_seconds, 4),
+                pacing_wait_seconds=round(pacing_wait_seconds, 4),
                 cost_usd=cost_usd,
                 cost_known=cost_known,
                 cost_note=cost_note,
                 model_params=model_params,
+                run_config=run_config,
                 temperature_applied=temp_applied,
                 terminated_reason=final_graph_state.get("terminated_reason"),
             )
@@ -338,6 +500,7 @@ def run_benchmark(
                 task_id=task.id,
                 lang=lang,
                 run_index=run_index,
+                run_fingerprint=task_fingerprint,
                 seed_state=seed_state,
                 final_state=final_state,
             )
@@ -345,6 +508,43 @@ def run_benchmark(
             write_trajectory(record, traj_path, overwrite=True)
             write_state_dump(state_record, state_path)
             written_paths.append(traj_path)
+
+            if progress_callback is not None:
+                progress_callback(
+                    {
+                        **progress_event,
+                        "event": "run_completed",
+                        "completed": completed_items,
+                        "status": run_status,
+                        "output_path": str(traj_path),
+                        "latency_seconds": round(latency, 4),
+                        "retry_count": retry_count,
+                        "wait_seconds": round(wait_seconds, 4),
+                        "known_cost_usd": cumulative_cost,
+                    }
+                )
+            emit(
+                f"[{task_index}/{len(tasks)}] Finished task={task.id} run={run_index + 1}/{runs} "
+                f"status={run_status} latency={latency:.2f}s retries={retry_count}"
+            )
+
+            if cumulative_cost > cfg.budget_cap_usd:
+                budget_exceeded = True
+                budget_event = {
+                    "event": "budget_exceeded",
+                    "known_cost_usd": cumulative_cost,
+                    "budget_cap_usd": cfg.budget_cap_usd,
+                    "soft_cap": True,
+                    "task_id": task.id,
+                    "run_index": run_index,
+                }
+                if progress_callback is not None:
+                    progress_callback(budget_event)
+                emit(
+                    f"Budget cap exceeded after completed run: known cost "
+                    f"${cumulative_cost:.4f} > ${cfg.budget_cap_usd:.4f}; "
+                    "remaining runs were not started."
+                )
 
             if err_type == "quota_exhausted" and not circuit_broken:
                 circuit_broken = True
@@ -367,12 +567,117 @@ def run_benchmark(
     return written_paths
 
 
+def _public_run_config(model_name: str, config: BenchmarkConfig) -> dict[str, Any]:
+    """Return reproducibility settings without provider credentials."""
+    values = _redact_public_value(config.model_dump(mode="json"))
+    for secret_field in (
+        "anthropic_api_key",
+        "openai_api_key",
+        "google_api_key",
+        "openrouter_api_key",
+        "nvidia_api_key",
+    ):
+        values.pop(secret_field, None)
+    values["package_version"] = __version__
+    values["harness_source_sha256"] = compute_source_hash()
+    values["model_id"] = model_name
+    return values
+
+
+def _redact_public_value(value: Any, *, key: str = "") -> Any:
+    """Remove credential-like values before settings enter run artifacts or browser APIs."""
+    normalized_key = "".join(character for character in key.casefold() if character.isalnum())
+    secret_markers = (
+        "apikey",
+        "privatekey",
+        "accesskey",
+        "clientkey",
+        "signingkey",
+        "authheader",
+        "authkey",
+        "authsecret",
+        "authtoken",
+        "authvalue",
+        "token",
+        "password",
+        "secret",
+        "credential",
+        "authorization",
+        "bearer",
+        "cookie",
+        "sessionid",
+    )
+    if normalized_key in {"auth", "authentication"} or any(
+        marker in normalized_key for marker in secret_markers
+    ):
+        return "<redacted>" if value is not None else None
+    if isinstance(value, dict):
+        return {str(name): _redact_public_value(item, key=str(name)) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_public_value(item, key=key) for item in value]
+    if isinstance(value, str) and normalized_key.endswith("baseurl"):
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return "<redacted-invalid-url>"
+        host = parsed.hostname or ""
+        try:
+            if parsed.port is not None:
+                host = f"{host}:{parsed.port}"
+        except ValueError:
+            return "<redacted-invalid-url>"
+        def redact_url_fields(encoded: str) -> str:
+            values = []
+            for name, item in parse_qsl(encoded, keep_blank_values=True):
+                normalized_name = "".join(
+                    character for character in name.casefold() if character.isalnum()
+                )
+                is_secret = normalized_name == "key" or normalized_name in {
+                    "auth",
+                    "authentication",
+                } or any(marker in normalized_name for marker in secret_markers)
+                values.append((name, "<redacted>" if is_secret else item))
+            return urlencode(values)
+
+        query = redact_url_fields(parsed.query)
+        fragment_key = "".join(
+            character for character in parsed.fragment.casefold() if character.isalnum()
+        )
+        fragment = (
+            ""
+            if fragment_key.startswith("auth") or any(
+                marker in fragment_key
+                for marker in (
+                    "key",
+                    "token",
+                    "password",
+                    "secret",
+                    "authorization",
+                    "bearer",
+                    "cookie",
+                    "sessionid",
+                )
+            )
+            else parsed.fragment
+        )
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or query != parsed.query
+            or fragment != parsed.fragment
+        ):
+            return urlunsplit((parsed.scheme, host, parsed.path, query, fragment))
+    return value
+
+
 def replay_gold_tasks(
     task_file: Path,
     seeds_dir: Path = Path("data/seeds"),
 ) -> list[ScoredRun]:
     """Execute `gold_tool_calls` against reset services and score every replayable task."""
     tasks = load_tasks(task_file, skip_templates_in_pilot=True)
+    if any(task.id.startswith("tmpl-") for task in tasks):
+        raise ValueError("Template examples cannot be replayed as benchmark tasks")
     results: list[ScoredRun] = []
 
     for task in tasks:

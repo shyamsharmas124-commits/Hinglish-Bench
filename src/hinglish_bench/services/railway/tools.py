@@ -94,6 +94,12 @@ class AlreadyCancelledError(ToolError):
     error_type: Literal["AlreadyCancelled"] = "AlreadyCancelled"
 
 
+class ScheduleNotFoundError(ToolError):
+    """Typed error returned when a valid date has no schedule for the train/class."""
+
+    error_type: Literal["ScheduleNotFound"] = "ScheduleNotFound"
+
+
 RailwayToolError = (
     SoldOutError
     | UnknownTrainError
@@ -104,6 +110,7 @@ RailwayToolError = (
     | UnknownPassengerError
     | UnknownPnrError
     | AlreadyCancelledError
+    | ScheduleNotFoundError
     | IdempotencyKeyConflictError
     | InternalServiceError
 )
@@ -368,8 +375,11 @@ def _lookup_schedule(
 
     schedule = session.get(TrainSchedule, (train_norm, class_norm, parsed_date))
     if schedule is None:
-        return None, InvalidDateError(
-            message=f"No schedule found for train '{train_norm}' ({class_norm}) on {parsed_date}.",
+        return None, ScheduleNotFoundError(
+            message=(
+                f"No schedule exists for train '{train_norm}' ({class_norm}) on "
+                f"{parsed_date}; the date is valid but this service does not run then."
+            ),
             details={"train_no": train_norm, "travel_class": class_norm, "date": parsed_date},
         )
     return schedule, None

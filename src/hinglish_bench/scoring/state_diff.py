@@ -110,6 +110,8 @@ class ScoredRun(BaseModel):
     model_seconds: float = 0.0
     retry_count: int = 0
     wait_seconds: float = 0.0
+    retry_wait_seconds: float = 0.0
+    pacing_wait_seconds: float = 0.0
     reasons: list[str] = Field(default_factory=list)
     trajectory_path: str
 
@@ -250,8 +252,10 @@ def score_trajectory_dir(
     if not trajectories_dir.exists():
         raise FileNotFoundError(f"Trajectories directory not found: {trajectories_dir}")
 
-    tasks_by_id = {task.id: task for task in load_tasks(tasks_file)}
-    traj_files = sorted(trajectories_dir.glob("*.jsonl"))
+    tasks_by_id = {
+        task.id: task for task in load_tasks(tasks_file, skip_templates_in_pilot=True)
+    }
+    traj_files = sorted(trajectories_dir.rglob("*.jsonl"))
     if not traj_files:
         raise FileNotFoundError(f"No trajectory .jsonl files found in {trajectories_dir}")
 
@@ -260,7 +264,7 @@ def score_trajectory_dir(
     aborted_runs: list[ScoredRun] = []
     agg_inputs: list[tuple[str, str, bool]] = []
     fingerprint_warnings: list[str] = []
-    fp_cache: dict[tuple[str, str], str | None] = {}
+    fp_cache: dict[tuple[str, str, str], str | None] = {}
     default_cfg = BenchmarkConfig()
     default_temperature = default_cfg.temperature
 
@@ -271,18 +275,49 @@ def score_trajectory_dir(
         state_dump = StateDumpRecord.model_validate_json(state_path.read_text(encoding="utf-8"))
 
         for record in load_trajectory(traj_path):
+            if (
+                state_dump.model_id != record.model_id
+                or state_dump.task_id != record.task_id
+                or state_dump.lang != record.lang
+                or state_dump.run_index != record.run_index
+                or (
+                    state_dump.run_fingerprint is not None
+                    and state_dump.run_fingerprint != record.run_fingerprint
+                )
+            ):
+                raise ValueError(
+                    f"State dump metadata does not match trajectory {traj_path}: "
+                    f"trajectory=({record.model_id}, {record.task_id}, {record.lang}, "
+                    f"{record.run_index}), state=({state_dump.model_id}, {state_dump.task_id}, "
+                    f"{state_dump.lang}, {state_dump.run_index})"
+                )
             task = tasks_by_id.get(record.task_id)
             if task is not None:
-                cache_key = (task.id, record.model_id)
+                fingerprint_settings = json.dumps(
+                    {
+                        "run_config": record.run_config,
+                        "model_params": record.model_params,
+                        "temperature": record.run_config.get(
+                            "temperature", default_temperature
+                        ),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=str,
+                )
+                cache_key = (task.id, record.model_id, fingerprint_settings)
                 if cache_key not in fp_cache:
                     try:
                         fp_cache[cache_key] = compute_run_fingerprint(
                             task,
                             seeds_dir=seeds_dir,
-                            temperature=default_temperature,
-                            model_params=default_cfg.extra_params_for_model(record.model_id),
+                            temperature=float(
+                                record.run_config.get("temperature", default_temperature)
+                            ),
+                            model_params=record.model_params,
+                            run_config=record.run_config,
                         )
-                    except FileNotFoundError:
+                    except (FileNotFoundError, ValueError):
                         fp_cache[cache_key] = None
                 current_fp = fp_cache[cache_key]
                 if current_fp is not None and record.run_fingerprint != current_fp:
@@ -315,6 +350,8 @@ def score_trajectory_dir(
                         model_seconds=record.model_seconds,
                         retry_count=record.retry_count,
                         wait_seconds=record.wait_seconds,
+                        retry_wait_seconds=record.retry_wait_seconds,
+                        pacing_wait_seconds=record.pacing_wait_seconds,
                         reasons=[record.error_message or record.error_type or "aborted"],
                         trajectory_path=str(traj_path),
                     )
@@ -340,6 +377,8 @@ def score_trajectory_dir(
                         model_seconds=record.model_seconds,
                         retry_count=record.retry_count,
                         wait_seconds=record.wait_seconds,
+                        retry_wait_seconds=record.retry_wait_seconds,
+                        pacing_wait_seconds=record.pacing_wait_seconds,
                         reasons=[record.error_message or "provider error"],
                         trajectory_path=str(traj_path),
                     )
@@ -363,6 +402,8 @@ def score_trajectory_dir(
                         model_seconds=record.model_seconds,
                         retry_count=record.retry_count,
                         wait_seconds=record.wait_seconds,
+                        retry_wait_seconds=record.retry_wait_seconds,
+                        pacing_wait_seconds=record.pacing_wait_seconds,
                         reasons=[f"Unknown task_id '{record.task_id}' not in {tasks_file}"],
                         trajectory_path=str(traj_path),
                     )
@@ -425,6 +466,8 @@ def score_trajectory_dir(
                     model_seconds=record.model_seconds,
                     retry_count=record.retry_count,
                     wait_seconds=record.wait_seconds,
+                    retry_wait_seconds=record.retry_wait_seconds,
+                    pacing_wait_seconds=record.pacing_wait_seconds,
                     reasons=reasons,
                     trajectory_path=str(traj_path),
                 )

@@ -143,6 +143,11 @@ class BenchmarkReport(BaseModel):
     task_file_hash: str
     git_commit: str
     scipy_version: str
+    numpy_version: str = str(np.__version__)
+    task_count: int = 0
+    category_task_counts: dict[str, int] = Field(default_factory=dict)
+    independently_reviewed_task_count: int = 0
+    unreviewed_task_count: int = 0
     bootstrap_resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES
     bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED
     collapse_rule: str = (
@@ -260,7 +265,7 @@ def _load_trajectory_metadata(
     runs_dir: Path,
 ) -> dict[tuple[str, str, str, int, str], TrajectoryRecord]:
     by_key: dict[tuple[str, str, str, int, str], TrajectoryRecord] = {}
-    for traj_path in sorted(runs_dir.glob("*.jsonl")):
+    for traj_path in sorted(runs_dir.rglob("*.jsonl")):
         for rec in load_trajectory(traj_path):
             key = (rec.model_id, rec.task_id, rec.lang, rec.run_index, str(traj_path))
             by_key[key] = rec
@@ -599,8 +604,41 @@ def generate_report(
 ) -> BenchmarkReport:
     """Compute statistical per-model, paired, and category report over `runs_dir`."""
     score_report: ScoreReport = score_trajectory_dir(runs_dir, task_file, seeds_dir=seeds_dir)
-    tasks = load_tasks(task_file)
+    tasks = load_tasks(task_file, skip_templates_in_pilot=True)
     categories_by_task = {task.id: task.category for task in tasks}
+    category_task_counts: dict[str, int] = defaultdict(int)
+    for task in tasks:
+        category_task_counts[task.category] += 1
+    review_path = (
+        task_file.parent / "reviews.json"
+        if task_file.parent.name == "authoring"
+        else task_file.parent.parent / "authoring" / "reviews.json"
+    )
+    try:
+        review_records = json.loads(review_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        review_records = {}
+    if not isinstance(review_records, dict):
+        review_records = {}
+    try:
+        dataset_key = task_file.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        dataset_key = task_file.as_posix()
+    def has_current_independent_approval(task: Any) -> bool:
+        review = review_records.get(f"{dataset_key}::{task.id}") or review_records.get(task.id)
+        if not isinstance(review, dict):
+            return False
+        reviewer_id = review.get("reviewer_id")
+        expected_hash = hashlib.sha256(task.model_dump_json().encode("utf-8")).hexdigest()
+        return (
+            review.get("status") == "approved"
+            and review.get("reviewed_task_sha256") == expected_hash
+            and isinstance(reviewer_id, str)
+            and reviewer_id.casefold()
+            not in {"tbd", "", "unknown", task.annotator_id.casefold()}
+        )
+
+    independently_reviewed = sum(has_current_independent_approval(task) for task in tasks)
     traj_meta = _load_trajectory_metadata(runs_dir)
 
     ok_by_model: dict[str, list[ScoredRun]] = defaultdict(list)
@@ -642,6 +680,11 @@ def generate_report(
         task_file_hash=_file_sha256(task_file),
         git_commit=_git_commit_sha(task_file.parent),
         scipy_version=str(scipy.__version__),
+        numpy_version=str(np.__version__),
+        task_count=len(tasks),
+        category_task_counts=dict(sorted(category_task_counts.items())),
+        independently_reviewed_task_count=independently_reviewed,
+        unreviewed_task_count=len(tasks) - independently_reviewed,
         bootstrap_resamples=bootstrap_resamples,
         bootstrap_seed=bootstrap_seed,
         model_ids=all_models,
@@ -686,6 +729,24 @@ def format_report_markdown(report: BenchmarkReport) -> str:
     lines.append(f"- **Models:** {', '.join(report.model_ids) or '(none)'}")
     lines.append(f"- **Runs dir:** `{report.runs_dir}`")
     lines.append(f"- **Task file:** `{report.task_file}` (sha256: `{report.task_file_hash}`)")
+    lines.append(
+        f"- **Task coverage:** {report.task_count} tasks; "
+        f"{report.independently_reviewed_task_count} independently reviewed, "
+        f"{report.unreviewed_task_count} pending review"
+    )
+    if report.category_task_counts:
+        category_summary = ", ".join(
+            f"{category}={count}" for category, count in report.category_task_counts.items()
+        )
+        lines.append(f"- **Tasks by category:** {category_summary}")
+    lines.append(
+        "- **Interpretation:** confidence intervals quantify uncertainty over this task set; "
+        "they do not establish population-wide model performance."
+    )
+    lines.append(
+        "- **Failure causes:** deterministic checks are combined with heuristic attribution; "
+        "inspect messages, tool evidence, and state diffs before treating a cause as definitive."
+    )
     lines.append(f"- **Git commit:** `{report.git_commit}`")
     if report.run_dates:
         date_span = (
@@ -702,6 +763,7 @@ def format_report_markdown(report: BenchmarkReport) -> str:
     lines.append(
         f"- **Bootstrap:** {report.bootstrap_resamples} resamples (seed={report.bootstrap_seed}), "
         f"`scipy=={report.scipy_version}`"
+        f", `numpy=={report.numpy_version}`"
     )
     lines.append(f"- **Aggregation rule:** {report.collapse_rule}")
     lines.append("")
@@ -912,6 +974,9 @@ def format_report_markdown(report: BenchmarkReport) -> str:
         lines.append("")
 
         lines.append("### Failure-Cause Counts by Language")
+        lines.append(
+            "Counts are triage labels inferred from stored evidence, not independent ground-truth annotations."
+        )
         if not model.failure_causes:
             lines.append("_(no failed, errored, or aborted runs)_")
         else:

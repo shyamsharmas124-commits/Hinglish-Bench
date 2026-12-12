@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +24,8 @@ class ModelCallTiming(BaseModel):
     model_seconds: float = Field(ge=0.0)
     retries: int = Field(default=0, ge=0)
     wait_seconds: float = Field(default=0.0, ge=0.0)
+    retry_wait_seconds: float = Field(default=0.0, ge=0.0)
+    pacing_wait_seconds: float = Field(default=0.0, ge=0.0)
 
 
 class TrajectoryRecord(BaseModel):
@@ -47,10 +51,13 @@ class TrajectoryRecord(BaseModel):
     model_seconds: float = Field(default=0.0, ge=0.0)
     retry_count: int = Field(default=0, ge=0)
     wait_seconds: float = Field(default=0.0, ge=0.0)
+    retry_wait_seconds: float = Field(default=0.0, ge=0.0)
+    pacing_wait_seconds: float = Field(default=0.0, ge=0.0)
     cost_usd: float | None = Field(default=None, ge=0.0)
     cost_known: bool = True
     cost_note: str | None = None
     model_params: dict[str, Any] = Field(default_factory=dict)
+    run_config: dict[str, Any] = Field(default_factory=dict)
     temperature_applied: bool = True
     terminated_reason: str | None = None
 
@@ -62,6 +69,7 @@ class StateDumpRecord(BaseModel):
     task_id: str
     lang: Language
     run_index: int = Field(ge=0)
+    run_fingerprint: str | None = None
     seed_state: dict[str, Any]
     final_state: dict[str, Any]
 
@@ -74,18 +82,23 @@ def write_trajectory(
 ) -> None:
     """Write a `TrajectoryRecord` as a JSONL line (append or overwrite)."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    mode = "w" if overwrite else "a"
-    with output_path.open(mode, encoding="utf-8") as handle:
-        handle.write(record.model_dump_json() + "\n")
+    if overwrite:
+        temp_path = output_path.with_name(f".{output_path.name}.{uuid.uuid4().hex}.tmp")
+        temp_path.write_text(record.model_dump_json() + "\n", encoding="utf-8")
+        os.replace(temp_path, output_path)
+    else:
+        with output_path.open("a", encoding="utf-8") as handle:
+            handle.write(record.model_dump_json() + "\n")
 
 
 def write_state_dump(record: StateDumpRecord, output_path: Path) -> None:
     """Write the service seed/final state snapshot JSON alongside a trajectory file."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        json.dumps(record.model_dump(mode="json"), indent=2) + "\n",
-        encoding="utf-8",
+    temp_path = output_path.with_name(f".{output_path.name}.{uuid.uuid4().hex}.tmp")
+    temp_path.write_text(
+        json.dumps(record.model_dump(mode="json"), indent=2) + "\n", encoding="utf-8"
     )
+    os.replace(temp_path, output_path)
 
 
 def load_trajectory(path: Path) -> list[TrajectoryRecord]:

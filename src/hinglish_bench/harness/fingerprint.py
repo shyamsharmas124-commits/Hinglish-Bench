@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -27,21 +28,41 @@ def resolve_seed_path(service_name: ServiceName, seed_state_id: str, seeds_dir: 
         seeds_dir / f"{seed_state_id}.json"
         if seed_state_id.startswith(f"{service_name}_")
         else None,
-        seeds_dir / f"{service_name}_default.json",
     ]
+    root = seeds_dir.resolve()
     for candidate in candidates:
-        if candidate is not None and candidate.exists():
-            return candidate
+        if candidate is None:
+            continue
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"Seed path escapes seeds directory: {candidate}")
+        if resolved.exists():
+            return resolved
     raise FileNotFoundError(
         f"No seed file found for service '{service_name}' and seed_state_id '{seed_state_id}' "
         f"in {seeds_dir}"
     )
 
 
+@lru_cache(maxsize=1)
+def compute_source_hash() -> str:
+    """Hash all Python implementation files that define this benchmark package."""
+    package_root = Path(__file__).resolve().parents[1]
+    source_hash = hashlib.sha256()
+    for source_path in sorted(package_root.rglob("*.py")):
+        relative_path = source_path.relative_to(package_root).as_posix()
+        source_hash.update(relative_path.encode("utf-8"))
+        source_hash.update(b"\0")
+        source_hash.update(source_path.read_bytes())
+        source_hash.update(b"\0")
+    return source_hash.hexdigest()
+
+
 def tools_for_services(
     service_names: Sequence[ServiceName],
     *,
     seed_state_id: str = "default",
+    seed_state_ids: dict[ServiceName, str] | None = None,
     seeds_dir: Path = DEFAULT_SEEDS_DIR,
 ) -> list[BaseTool]:
     """Build LangChain tool definitions for `service_names` without touching SQLite on disk."""
@@ -51,7 +72,10 @@ def tools_for_services(
             svc = UpiService(db_path=Path("unused_upi.sqlite"))
         else:
             try:
-                seed_path: Path | None = resolve_seed_path(service_name, seed_state_id, seeds_dir)
+                active_seed_id = (seed_state_ids or {}).get(service_name, seed_state_id)
+                seed_path: Path | None = resolve_seed_path(
+                    service_name, active_seed_id, seeds_dir
+                )
             except FileNotFoundError:
                 seed_path = None
             svc = RailwayService(db_path=Path("unused_railway.sqlite"), seed_path=seed_path)
@@ -85,6 +109,7 @@ def compute_run_fingerprint(
     seeds_dir: Path = DEFAULT_SEEDS_DIR,
     temperature: float | None = 0.0,
     model_params: dict[str, Any] | None = None,
+    run_config: dict[str, Any] | None = None,
     tools: Sequence[BaseTool] | None = None,
     system_prompt_template: str = SYSTEM_PROMPT_TEMPLATE,
     package_version: str = __version__,
@@ -96,19 +121,22 @@ def compute_run_fingerprint(
         else tools_for_services(
             task.services,
             seed_state_id=task.seed_state_id,
+            seed_state_ids=task.seed_state_ids,
             seeds_dir=seeds_dir,
         )
     )
     seed_contents = {
-        service_name: resolve_seed_path(service_name, task.seed_state_id, seeds_dir).read_text(
-            encoding="utf-8"
-        )
+        service_name: resolve_seed_path(
+            service_name, task.seed_id_for_service(service_name), seeds_dir
+        ).read_text(encoding="utf-8")
         for service_name in task.services
     }
     payload = {
         "model_params": model_params or {},
         "package_version": package_version,
+        "run_config": run_config or {},
         "seed_files": seed_contents,
+        "source_hash": compute_source_hash(),
         "system_prompt_template": system_prompt_template,
         "task": task.model_dump(mode="json"),
         "temperature": temperature,

@@ -1,6 +1,6 @@
 # Pilot Tool Specification (`upi` & `railway`)
 
-This document defines the tool contracts for the 30-task `hinglish-bench` pilot. Matching Pydantic argument/return/error models and `@tool` stubs live in [services/upi/tools.py](../src/hinglish_bench/services/upi/tools.py) and [services/railway/tools.py](../src/hinglish_bench/services/railway/tools.py).
+This document defines the tool contracts for the current `hinglish-bench` pilot (11 checked-in tasks). Matching Pydantic argument/return/error models and `@tool` stubs live in [services/upi/tools.py](../src/hinglish_bench/services/upi/tools.py) and [services/railway/tools.py](../src/hinglish_bench/services/railway/tools.py).
 
 ## Global Conventions
 
@@ -88,13 +88,13 @@ Search fictional trains between `source` and `destination` station codes on `dat
 Get the per-passenger fare in integer paise for a train, class, and ISO date.
 - **Args:** `GetFareArgs` (`train_no: str`, `travel_class: str`, `date: str`)
 - **Returns:** `GetFareResult` (`ok: true`, `train_no: str`, `travel_class: str`, `date: str`, `fare_paise: int`)
-- **Typed Errors:** `UnknownTrain`, `InvalidTravelClass`, `InvalidDate`
+- **Typed Errors:** `UnknownTrain`, `InvalidTravelClass`, `InvalidDate`, `ScheduleNotFound`
 
 #### `check_availability(train_no, travel_class, date)`
 Check remaining seat count and availability status (`AVAILABLE`, `SOLD_OUT`, `WL`) for a train, class, and ISO date.
 - **Args:** `CheckAvailabilityArgs` (`train_no: str`, `travel_class: str`, `date: str`)
 - **Returns:** `CheckAvailabilityResult` (`ok: true`, `train_no: str`, `travel_class: str`, `date: str`, `seats_available: int`, `waitlist_count: int`, `status: str`)
-- **Typed Errors:** `UnknownTrain`, `InvalidTravelClass`, `InvalidDate`
+- **Typed Errors:** `UnknownTrain`, `InvalidTravelClass`, `InvalidDate`, `ScheduleNotFound`
 
 #### `get_pnr_status(pnr)`
 Look up booking status and passenger IDs for a fictional PNR.

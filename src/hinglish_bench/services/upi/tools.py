@@ -98,6 +98,7 @@ class SendMoneyArgs(BaseModel):
 
     payee_vpa: str = Field(description="Fictional UPI VPA of the recipient.")
     amount: int = Field(
+        strict=True,
         description="Transfer amount in integer rupees (converted to paise internally).",
     )
     note: str = Field(default="", description="Optional payment remark.")
@@ -132,6 +133,7 @@ class RequestMoneyArgs(BaseModel):
 
     payer_vpa: str = Field(description="Fictional UPI VPA of the payer.")
     amount: int = Field(
+        strict=True,
         description="Requested amount in integer rupees (converted to paise internally).",
     )
     note: str = Field(default="", description="Optional collect request note.")

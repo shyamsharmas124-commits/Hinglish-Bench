@@ -52,12 +52,21 @@ def estimate_cost_usd(
     model_name: str,
     input_tokens: int,
     output_tokens: int,
+    pricing_overrides: dict[str, tuple[float, float]] | None = None,
 ) -> tuple[float | None, bool]:
-    """Return `(cost_usd, cost_known)`; NVIDIA free tier returns `(0.0, False)`."""
+    """Return known token cost using an optional user override before repository rates."""
     if model_name.lower().startswith("nvidia:"):
         return 0.0, False
-    normalized = model_name.split("/", 1)[-1].lower()
-    rates = MODEL_PRICING_USD_PER_1M.get(normalized)
+    normalized = model_name.split("/")[-1].lower()
+    overrides = pricing_overrides or {}
+    rates = next(
+        (
+            value
+            for key, value in overrides.items()
+            if key.casefold() in {model_name.casefold(), normalized}
+        ),
+        MODEL_PRICING_USD_PER_1M.get(normalized),
+    )
     if rates is None:
         logger.warning(
             "Model '%s' is missing from MODEL_PRICING_USD_PER_1M; recording cost_known=False.",

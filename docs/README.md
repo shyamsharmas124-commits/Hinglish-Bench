@@ -4,6 +4,7 @@ Pilot task specifications and service schemas live in this directory:
 - [Task Authoring Guide](task-authoring.md)
 - [Pilot Tool Specification](tools.md)
 - [Pilot Seed Data Reference](seeds.md)
+- [Configuration and Provider Setup](configuration.md)
 
 ## Statistical Report (`hinglish-bench report`)
 

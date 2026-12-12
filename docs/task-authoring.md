@@ -20,9 +20,12 @@ Before writing any task, check [docs/seeds.md](seeds.md) for exact IDs, balances
 | `category` | `string` | Yes | Short snake_case category (e.g. `upi_send_money`, `railway_conditional_book`). |
 | `difficulty` | `"easy" \| "medium" \| "hard"` | Yes | Task difficulty tier. |
 | `services` | `list["upi" \| "railway"]` | Yes | Non-empty list of services mounted for the run. |
+| `tags` | `list[string]` | No (`[]`) | Unique labels for safety, ambiguity, tool sequencing, temporal reasoning, recovery, or other analysis slices. |
 | `utterance_hinglish_roman` | `string` | Yes | Natural Roman-script Hinglish user prompt (`>= 10` chars, must differ from `utterance_english`). |
 | `utterance_english` | `string` | Yes | Human-written English twin expressing the exact same request (`>= 10` chars). |
+| `follow_up_turns` | `list[PairedUtterance]` | No (`[]`) | Optional scripted bilingual user turns appended to the same conversation and service state. Each turn contains `utterance_hinglish_roman` and `utterance_english`. |
 | `seed_state_id` | `string` | Yes | Seed name without `.json` (`upi_default`, `upi_low_balance`, `railway_default`). |
+| `seed_state_ids` | `object` | No (`{}`) | Optional per-service seed IDs when a task combines services with different starting states, e.g. `{"upi":"upi_low_balance","railway":"railway_default"}`. |
 | `expected_final_state` | `object` | Yes | Expected DB assertions (`{}` when `expect_no_state_change` is `true`). See exact JSON shape below. |
 | `allow_extra_rows` | `list[string]` | No (`[]`) | Optional mutating table names that opt out of exact delta row-count checks. |
 | `gold_tool_calls` | `list[GoldToolCall]` | No (`[]`) | Ordered reference tool calls that pass `validate-tasks --replay-gold`. |

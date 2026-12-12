@@ -24,6 +24,7 @@ from hinglish_bench.harness.models import (
     is_temperature_rejection,
     strip_temperature,
 )
+from hinglish_bench.harness.control import RunControl
 from hinglish_bench.harness.trajectory import ModelCallTiming, RunStatus
 from hinglish_bench.services.base import DEFAULT_FROZEN_TIME_ISO, FrozenClock
 
@@ -67,6 +68,8 @@ class AgentState(BaseModel):
     model_seconds: float = 0.0
     retry_count: int = 0
     wait_seconds: float = 0.0
+    retry_wait_seconds: float = 0.0
+    pacing_wait_seconds: float = 0.0
     terminated_reason: str | None = None
 
 
@@ -94,7 +97,7 @@ class RequestPacer:
             return 0.0
         return 60.0 / self.max_requests_per_minute
 
-    def acquire(self) -> float:
+    def acquire(self, control: RunControl | None = None) -> float:
         """Wait as needed before issuing a model call; returns seconds slept."""
         clock = self._clock_fn or time.monotonic
         sleep = self._sleep_fn or time.sleep
@@ -104,9 +107,14 @@ class RequestPacer:
             now = clock()
             remaining = interval - (now - self._last_request_at)
             if remaining > 0:
-                sleep(remaining)
-                slept = remaining
-                self.total_slept_seconds += remaining
+                if control is None:
+                    sleep(remaining)
+                    slept = remaining
+                else:
+                    started = clock()
+                    control.wait(remaining)
+                    slept = max(0.0, clock() - started)
+                self.total_slept_seconds += slept
         self._last_request_at = clock()
         self.request_count += 1
         return slept
@@ -125,6 +133,8 @@ def build_agent_graph(
     max_requests_per_minute: float = 30.0,
     pacer: RequestPacer | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    control: RunControl | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> CompiledStateGraph[AgentState, Any, AgentState, AgentState]:
     """Build an explicit agent-tool loop graph with step limits, pacing, and explicit retries."""
     tool_list = list(tools)
@@ -154,14 +164,56 @@ def build_agent_graph(
         next_step = state.step_count + 1
         call_retries = 0
         call_wait = 0.0
+        call_pacing_wait = 0.0
         transient_attempt = 0
         rate_limit_attempt = 0
         pure_model_seconds = 0.0
         response: BaseMessage | None = None
         last_error: BaseException | None = None
 
+        def cancelled_result() -> dict[str, Any]:
+            timing = ModelCallTiming(
+                step=next_step,
+                model_seconds=round(pure_model_seconds, 4),
+                retries=call_retries,
+                wait_seconds=round(call_wait + call_pacing_wait, 4),
+                retry_wait_seconds=round(call_wait, 4),
+                pacing_wait_seconds=round(call_pacing_wait, 4),
+            )
+            return {
+                "status": "aborted",
+                "error_type": "cancelled",
+                "error_message": "Run cancelled by user.",
+                "terminated_reason": "cancelled",
+                "temperature_applied": temperature_applied,
+                "model_calls": [*state.model_calls, timing],
+                "model_seconds": round(state.model_seconds + pure_model_seconds, 4),
+                "retry_count": state.retry_count + call_retries,
+                "wait_seconds": round(state.wait_seconds + call_wait + call_pacing_wait, 4),
+                "retry_wait_seconds": round(state.retry_wait_seconds + call_wait, 4),
+                "pacing_wait_seconds": round(state.pacing_wait_seconds + call_pacing_wait, 4),
+                "step_count": next_step,
+            }
+
         while True:
-            active_pacer.acquire()
+            if control is not None and not control.checkpoint():
+                return cancelled_result()
+            if progress_callback is not None:
+                progress_callback(
+                    {"event": "model_attempt", "step": next_step, "attempt": call_retries + 1}
+                )
+            pacing_wait = active_pacer.acquire(control=control)
+            call_pacing_wait += pacing_wait
+            if progress_callback is not None and pacing_wait > 0:
+                progress_callback(
+                    {
+                        "event": "pacing_wait",
+                        "step": next_step,
+                        "wait_seconds": round(pacing_wait, 4),
+                    }
+                )
+            if control is not None and not control.checkpoint():
+                return cancelled_result()
             t0 = time.perf_counter()
             try:
                 response = active_bound.invoke(call_messages)
@@ -176,6 +228,10 @@ def build_agent_graph(
                     )
                     temperature_applied = False
                     call_retries += 1
+                    if progress_callback is not None:
+                        progress_callback(
+                            {"event": "model_retry", "step": next_step, "reason": "temperature"}
+                        )
                     continue
 
                 if is_quota_exhausted(exc):
@@ -195,8 +251,22 @@ def build_agent_graph(
                         rate_limit_attempt += 1
                         call_retries += 1
                         if backoff > 0:
-                            sleep_fn(backoff)
-                            call_wait += backoff
+                            if control is None:
+                                sleep_fn(backoff)
+                                call_wait += backoff
+                            else:
+                                started = time.perf_counter()
+                                control.wait(backoff)
+                                call_wait += time.perf_counter() - started
+                        if progress_callback is not None:
+                            progress_callback(
+                                {
+                                    "event": "model_retry",
+                                    "step": next_step,
+                                    "reason": "rate_limit",
+                                    "wait_seconds": backoff,
+                                }
+                            )
                         continue
                     last_error = exc
                     break
@@ -206,8 +276,22 @@ def build_agent_graph(
                     transient_attempt += 1
                     call_retries += 1
                     if backoff > 0:
-                        sleep_fn(backoff)
-                        call_wait += backoff
+                        if control is None:
+                            sleep_fn(backoff)
+                            call_wait += backoff
+                        else:
+                            started = time.perf_counter()
+                            control.wait(backoff)
+                            call_wait += time.perf_counter() - started
+                    if progress_callback is not None:
+                        progress_callback(
+                            {
+                                "event": "model_retry",
+                                "step": next_step,
+                                "reason": "transient_provider_error",
+                                "wait_seconds": backoff,
+                            }
+                        )
                     continue
 
                 if is_provider_error(exc):
@@ -219,12 +303,16 @@ def build_agent_graph(
             step=next_step,
             model_seconds=round(pure_model_seconds, 4),
             retries=call_retries,
-            wait_seconds=round(call_wait, 4),
+            wait_seconds=round(call_wait + call_pacing_wait, 4),
+            retry_wait_seconds=round(call_wait, 4),
+            pacing_wait_seconds=round(call_pacing_wait, 4),
         )
         updated_calls = [*state.model_calls, timing]
         total_model_sec = round(state.model_seconds + pure_model_seconds, 4)
         total_retries = state.retry_count + call_retries
-        total_wait = round(state.wait_seconds + call_wait, 4)
+        total_retry_wait = round(state.retry_wait_seconds + call_wait, 4)
+        total_pacing_wait = round(state.pacing_wait_seconds + call_pacing_wait, 4)
+        total_wait = round(total_retry_wait + total_pacing_wait, 4)
 
         if last_error is not None or response is None:
             err_text = (
@@ -251,11 +339,25 @@ def build_agent_graph(
                 "model_seconds": total_model_sec,
                 "retry_count": total_retries,
                 "wait_seconds": total_wait,
+                "retry_wait_seconds": total_retry_wait,
+                "pacing_wait_seconds": total_pacing_wait,
                 "terminated_reason": err_type,
             }
             if not has_system:
                 error_payload["messages"] = [SystemMessage(content=system_prompt)]
             return error_payload
+
+        if progress_callback is not None:
+            progress_callback(
+                {
+                    "event": "model_response",
+                    "step": next_step,
+                    "tool_names": [tc["name"] for tc in response.tool_calls]
+                    if isinstance(response, AIMessage)
+                    else [],
+                    "text": response.content if isinstance(response.content, str) else "",
+                }
+            )
 
         has_tool_calls = isinstance(response, AIMessage) and bool(response.tool_calls)
         reason = None if has_tool_calls else "completed"
@@ -274,6 +376,8 @@ def build_agent_graph(
             "model_seconds": total_model_sec,
             "retry_count": total_retries,
             "wait_seconds": total_wait,
+            "retry_wait_seconds": total_retry_wait,
+            "pacing_wait_seconds": total_pacing_wait,
             "terminated_reason": reason,
         }
 
@@ -297,11 +401,33 @@ def build_agent_graph(
                 )
                 continue
 
+            if control is not None and not control.checkpoint():
+                tool_messages.append(
+                    ToolMessage(
+                        content="Run cancelled before this tool could execute.",
+                        name=tool_name,
+                        tool_call_id=tool_call_id,
+                    )
+                )
+                break
+
+            if progress_callback is not None:
+                progress_callback({"event": "tool_started", "tool_name": tool_name})
+
             try:
                 result = tool.invoke(tool_call["args"])
                 content = result.model_dump_json() if isinstance(result, BaseModel) else str(result)
             except Exception as exc:  # noqa: BLE001
                 content = f"Tool error ({type(exc).__name__}): {exc}"
+
+            if progress_callback is not None:
+                progress_callback(
+                    {
+                        "event": "tool_completed",
+                        "tool_name": tool_name,
+                        "result": content[:600],
+                    }
+                )
 
             tool_messages.append(
                 ToolMessage(

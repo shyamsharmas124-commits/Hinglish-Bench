@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import sys
+import threading
+import webbrowser
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
@@ -10,7 +13,11 @@ from typing import Annotated
 import typer
 
 from hinglish_bench.config import BenchmarkConfig
-from hinglish_bench.harness.runner import replay_gold_tasks, run_benchmark
+from hinglish_bench.harness.runner import (
+    _public_run_config,
+    replay_gold_tasks,
+    run_benchmark,
+)
 from hinglish_bench.harness.trajectory import Language, StateDumpRecord, load_trajectory
 from hinglish_bench.scoring.report import format_report_markdown, generate_report
 from hinglish_bench.scoring.state_diff import (
@@ -21,6 +28,8 @@ from hinglish_bench.scoring.state_diff import (
 from hinglish_bench.tasks.loader import validate_tasks_file
 
 app = typer.Typer(name="hinglish-bench", help="Hinglish agent benchmark CLI.")
+config_app = typer.Typer(help="Inspect effective, secret-safe configuration.")
+app.add_typer(config_app, name="config")
 
 
 class LangChoice(StrEnum):
@@ -132,7 +141,8 @@ def score(
             f"[{status}]{flag_suffix} model={item.model_id} lang={item.lang} "
             f"task={item.task_id} run={item.run_index}{cause_suffix} "
             f"latency={item.latency_seconds:.3f}s model={item.model_seconds:.3f}s "
-            f"retries={item.retry_count} wait={item.wait_seconds:.3f}s | {reason_text}"
+            f"retries={item.retry_count} retry_wait={item.retry_wait_seconds:.3f}s "
+            f"pacing_wait={item.pacing_wait_seconds:.3f}s | {reason_text}"
         )
 
     if report.error_runs:
@@ -144,7 +154,8 @@ def score(
                 f"[ERROR] model={err_item.model_id} lang={err_item.lang} "
                 f"task={err_item.task_id} run={err_item.run_index}{err_cause}{err_kind} "
                 f"latency={err_item.latency_seconds:.3f}s model={err_item.model_seconds:.3f}s "
-                f"retries={err_item.retry_count} wait={err_item.wait_seconds:.3f}s | "
+                f"retries={err_item.retry_count} retry_wait={err_item.retry_wait_seconds:.3f}s "
+                f"pacing_wait={err_item.pacing_wait_seconds:.3f}s | "
                 f"{err_item.error_message or 'provider error'}"
             )
 
@@ -223,7 +234,7 @@ def validate_tasks(
     ] = Path("data/seeds"),
 ) -> None:
     """Validate a JSONL task dataset against the Pydantic Task schema (and optionally gold)."""
-    valid_count, errors = validate_tasks_file(tasks_file)
+    valid_count, errors = validate_tasks_file(tasks_file, seeds_dir=seeds_dir)
     if errors:
         for err in errors:
             typer.echo(err, err=True)
@@ -369,3 +380,93 @@ def report(
         json_out.write_text(rep.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
     typer.echo(markdown)
+
+
+@config_app.command("show")
+def config_show() -> None:
+    """Print effective settings and provider-key presence without secret values."""
+    config = BenchmarkConfig.from_env()
+    values = _public_run_config("<not selected>", config)
+    values.pop("model_id", None)
+    for key in (
+        "anthropic_api_key",
+        "openai_api_key",
+        "google_api_key",
+        "openrouter_api_key",
+        "nvidia_api_key",
+    ):
+        values[key.removesuffix("_api_key") + "_key_configured"] = bool(
+            getattr(config, key)
+        )
+    typer.echo(json.dumps(values, indent=2, ensure_ascii=False))
+
+
+@app.command()
+def doctor(
+    task_file: Annotated[
+        Path, typer.Option("--task-file", help="Dataset to preflight.")
+    ] = Path("data/pilot/tasks.jsonl"),
+    seeds_dir: Annotated[
+        Path, typer.Option("--seeds-dir", help="Directory containing seed JSON files.")
+    ] = Path("data/seeds"),
+) -> None:
+    """Check the Python version, task/seed integrity, and provider configuration."""
+    failed = False
+    python_ok = sys.version_info >= (3, 14)
+    typer.echo(
+        f"[{('OK' if python_ok else 'FAIL')}] Python {sys.version_info.major}."
+        f"{sys.version_info.minor} (requires 3.14+)"
+    )
+    failed |= not python_ok
+
+    valid_count, errors = validate_tasks_file(task_file, seeds_dir=seeds_dir)
+    if errors:
+        typer.echo(f"[FAIL] Dataset preflight: {task_file}")
+        for error in errors:
+            typer.echo(f"  - {error}")
+        failed = True
+    else:
+        typer.echo(f"[OK] Dataset preflight: {valid_count} tasks in {task_file}")
+
+    config = BenchmarkConfig.from_env()
+    providers = {
+        "Anthropic": config.anthropic_api_key,
+        "OpenAI": config.openai_api_key,
+        "Google": config.google_api_key,
+        "OpenRouter": config.openrouter_api_key,
+        "NVIDIA": config.nvidia_api_key,
+    }
+    configured = [name for name, key in providers.items() if key]
+    if configured:
+        typer.echo(f"[OK] Provider credentials configured: {', '.join(configured)}")
+    else:
+        typer.echo("[WARN] No provider credentials configured; model runs cannot start.")
+    typer.echo(f"[INFO] Seed directory: {seeds_dir.resolve()}")
+    typer.echo(f"[INFO] Run output directory: {Path('runs').resolve()}")
+    if failed:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def web(
+    host: Annotated[
+        str, typer.Option("--host", help="Bind address; 127.0.0.1 keeps the dashboard local.")
+    ] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", min=1, max=65535)] = 8787,
+    open_browser: Annotated[
+        bool, typer.Option("--open/--no-open", help="Open the local dashboard in a browser.")
+    ] = True,
+) -> None:
+    """Start the local-first web dashboard for runs, datasets, and task review."""
+    if host not in {"127.0.0.1", "localhost"}:
+        raise typer.BadParameter("Dashboard host must be 127.0.0.1 or localhost")
+    url = f"http://{host}:{port}"
+    if open_browser:
+        threading.Timer(0.8, webbrowser.open_new_tab, args=(url,)).start()
+    try:
+        from hinglish_bench.web import serve_dashboard
+
+        serve_dashboard(host=host, port=port)
+    except OSError as exc:
+        typer.echo(f"Dashboard failed to start: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
