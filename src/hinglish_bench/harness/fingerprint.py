@@ -73,9 +73,7 @@ def tools_for_services(
         else:
             try:
                 active_seed_id = (seed_state_ids or {}).get(service_name, seed_state_id)
-                seed_path: Path | None = resolve_seed_path(
-                    service_name, active_seed_id, seeds_dir
-                )
+                seed_path: Path | None = resolve_seed_path(service_name, active_seed_id, seeds_dir)
             except FileNotFoundError:
                 seed_path = None
             svc = RailwayService(db_path=Path("unused_railway.sqlite"), seed_path=seed_path)

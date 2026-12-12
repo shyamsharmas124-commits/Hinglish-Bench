@@ -395,17 +395,15 @@ def config_show() -> None:
         "openrouter_api_key",
         "nvidia_api_key",
     ):
-        values[key.removesuffix("_api_key") + "_key_configured"] = bool(
-            getattr(config, key)
-        )
+        values[key.removesuffix("_api_key") + "_key_configured"] = bool(getattr(config, key))
     typer.echo(json.dumps(values, indent=2, ensure_ascii=False))
 
 
 @app.command()
 def doctor(
-    task_file: Annotated[
-        Path, typer.Option("--task-file", help="Dataset to preflight.")
-    ] = Path("data/pilot/tasks.jsonl"),
+    task_file: Annotated[Path, typer.Option("--task-file", help="Dataset to preflight.")] = Path(
+        "data/pilot/tasks.jsonl"
+    ),
     seeds_dir: Annotated[
         Path, typer.Option("--seeds-dir", help="Directory containing seed JSON files.")
     ] = Path("data/seeds"),

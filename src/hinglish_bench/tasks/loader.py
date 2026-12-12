@@ -95,6 +95,7 @@ def validate_tasks_file(
 def _validate_task_references(task: Task, *, seeds_dir: Path) -> list[str]:
     """Validate seed references, expected tables, and gold-tool/service compatibility."""
     from hinglish_bench.harness.fingerprint import resolve_seed_path
+
     errors: list[str] = []
     for service_name in task.services:
         try:
@@ -159,9 +160,7 @@ def _validate_task_references(task: Task, *, seeds_dir: Path) -> list[str]:
     for call in task.gold_tool_calls:
         service_name = tool_service[call.tool]
         if service_name not in task.services:
-            errors.append(
-                f"gold tool '{call.tool}' requires service '{service_name}' in services"
-            )
+            errors.append(f"gold tool '{call.tool}' requires service '{service_name}' in services")
 
     return errors
 
@@ -178,9 +177,7 @@ def _validate_gold_tool_args(task: Task, *, seeds_dir: Path) -> list[str]:
         services = _create_services(task, Path(temp_dir), seeds_dir)
         try:
             tools = {
-                tool.name: tool
-                for service in services.values()
-                for tool in service.get_tools()
+                tool.name: tool for service in services.values() for tool in service.get_tools()
             }
             for index, call in enumerate(task.gold_tool_calls, start=1):
                 tool = tools.get(call.tool)
