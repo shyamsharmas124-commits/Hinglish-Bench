@@ -317,10 +317,7 @@ def run_benchmark(
                     error_message="aborted: circuit breaker",
                     messages=[
                         _serialize_message(SystemMessage(content=aborted_sys_prompt)),
-                        *[
-                            _serialize_message(HumanMessage(content=text))
-                            for text in utterances
-                        ],
+                        *[_serialize_message(HumanMessage(content=text)) for text in utterances],
                     ],
                     cost_usd=aborted_cost,
                     cost_known=cost_known,
@@ -365,6 +362,15 @@ def run_benchmark(
                     primary_clock = next(iter(services.values())).clock
                     system_prompt = build_system_prompt(primary_clock)
                     progress_turn = {"turn_index": 1, "turn_count": len(utterances)}
+
+                    def report_turn_progress(
+                        event: dict[str, Any],
+                        progress_event: dict[str, Any] = progress_event,
+                        progress_turn: dict[str, int] = progress_turn,
+                    ) -> None:
+                        if progress_callback is not None:
+                            progress_callback({**progress_event, **progress_turn, **event})
+
                     graph = build_agent_graph(
                         model=model,
                         tools=tools,
@@ -379,13 +385,7 @@ def run_benchmark(
                         pacer=active_pacer,
                         control=control,
                         progress_callback=(
-                            (
-                                lambda event: progress_callback(
-                                    {**progress_event, **progress_turn, **event}
-                                )
-                            )
-                            if progress_callback is not None
-                            else None
+                            report_turn_progress if progress_callback is not None else None
                         ),
                     )
 
@@ -404,8 +404,7 @@ def run_benchmark(
                     for turn_index, follow_up in enumerate(utterances[1:], start=2):
                         if (
                             final_graph_state.get("status", "ok") != "ok"
-                            or final_graph_state.get("terminated_reason")
-                            == "max_steps_reached"
+                            or final_graph_state.get("terminated_reason") == "max_steps_reached"
                         ):
                             break
                         progress_turn["turn_index"] = turn_index
@@ -612,7 +611,9 @@ def _redact_public_value(value: Any, *, key: str = "") -> Any:
     ):
         return "<redacted>" if value is not None else None
     if isinstance(value, dict):
-        return {str(name): _redact_public_value(item, key=str(name)) for name, item in value.items()}
+        return {
+            str(name): _redact_public_value(item, key=str(name)) for name, item in value.items()
+        }
     if isinstance(value, list):
         return [_redact_public_value(item, key=key) for item in value]
     if isinstance(value, str) and normalized_key.endswith("baseurl"):
@@ -626,16 +627,22 @@ def _redact_public_value(value: Any, *, key: str = "") -> Any:
                 host = f"{host}:{parsed.port}"
         except ValueError:
             return "<redacted-invalid-url>"
+
         def redact_url_fields(encoded: str) -> str:
             values = []
             for name, item in parse_qsl(encoded, keep_blank_values=True):
                 normalized_name = "".join(
                     character for character in name.casefold() if character.isalnum()
                 )
-                is_secret = normalized_name == "key" or normalized_name in {
-                    "auth",
-                    "authentication",
-                } or any(marker in normalized_name for marker in secret_markers)
+                is_secret = (
+                    normalized_name == "key"
+                    or normalized_name
+                    in {
+                        "auth",
+                        "authentication",
+                    }
+                    or any(marker in normalized_name for marker in secret_markers)
+                )
                 values.append((name, "<redacted>" if is_secret else item))
             return urlencode(values)
 
@@ -645,7 +652,8 @@ def _redact_public_value(value: Any, *, key: str = "") -> Any:
         )
         fragment = (
             ""
-            if fragment_key.startswith("auth") or any(
+            if fragment_key.startswith("auth")
+            or any(
                 marker in fragment_key
                 for marker in (
                     "key",

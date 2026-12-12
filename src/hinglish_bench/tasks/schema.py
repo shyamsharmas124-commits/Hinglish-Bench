@@ -35,7 +35,9 @@ MUTATING_TABLE_NAMES: frozenset[str] = frozenset(
     {"upi_transactions", "upi_collect_requests", "railway_bookings"}
 )
 SERVICE_TOOLS: dict[ServiceName, frozenset[str]] = {
-    "upi": frozenset({"get_balance", "send_money", "request_money", "get_transactions", "list_payees"}),
+    "upi": frozenset(
+        {"get_balance", "send_money", "request_money", "get_transactions", "list_payees"}
+    ),
     "railway": frozenset(
         {
             "search_trains",
@@ -88,7 +90,9 @@ class PairedUtterance(BaseModel):
         self.utterance_hinglish_roman = self.utterance_hinglish_roman.strip()
         self.utterance_english = self.utterance_english.strip()
         if len(self.utterance_hinglish_roman) < 10 or len(self.utterance_english) < 10:
-            raise ValueError("follow-up utterances must each contain at least 10 non-whitespace characters")
+            raise ValueError(
+                "follow-up utterances must each contain at least 10 non-whitespace characters"
+            )
         if self.utterance_hinglish_roman.casefold() == self.utterance_english.casefold():
             raise ValueError("follow-up Hinglish and English utterances must not be identical")
         return self
@@ -101,7 +105,10 @@ class Task(BaseModel):
         min_length=1,
         max_length=100,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
-        description="Unique filename-safe identifier using letters, numbers, dots, underscores, and hyphens.",
+        description=(
+            "Unique filename-safe identifier using letters, numbers, dots, "
+            "underscores, and hyphens."
+        ),
     )
     category: str = Field(min_length=1)
     difficulty: Difficulty
@@ -211,9 +218,7 @@ class Task(BaseModel):
                 or not seed_id[0].isalnum()
                 or any(not (char.isalnum() or char in "._-") for char in seed_id)
             ):
-                raise ValueError(
-                    f"seed_state_ids.{service_name} must be a safe seed identifier"
-                )
+                raise ValueError(f"seed_state_ids.{service_name} must be a safe seed identifier")
         if self.utterance_hinglish_roman.casefold() == self.utterance_english.casefold():
             raise ValueError("utterance_hinglish_roman and utterance_english must not be identical")
         for call in self.gold_tool_calls:
@@ -235,8 +240,7 @@ class Task(BaseModel):
             isinstance(service_state, dict)
             and isinstance(service_state.get("tables"), dict)
             and any(
-                bool(rows)
-                or (table_name in MUTATING_TABLE_NAMES and isinstance(rows, list))
+                bool(rows) or (table_name in MUTATING_TABLE_NAMES and isinstance(rows, list))
                 for table_name, rows in service_state["tables"].items()
             )
             for service_state in self.expected_final_state.values()

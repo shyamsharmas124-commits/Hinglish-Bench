@@ -15,6 +15,7 @@ from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, Field
 
+from hinglish_bench.harness.control import RunControl
 from hinglish_bench.harness.models import (
     extract_retry_after_seconds,
     is_provider_error,
@@ -24,7 +25,6 @@ from hinglish_bench.harness.models import (
     is_temperature_rejection,
     strip_temperature,
 )
-from hinglish_bench.harness.control import RunControl
 from hinglish_bench.harness.trajectory import ModelCallTiming, RunStatus
 from hinglish_bench.services.base import DEFAULT_FROZEN_TIME_ISO, FrozenClock
 

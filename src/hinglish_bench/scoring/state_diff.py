@@ -252,9 +252,7 @@ def score_trajectory_dir(
     if not trajectories_dir.exists():
         raise FileNotFoundError(f"Trajectories directory not found: {trajectories_dir}")
 
-    tasks_by_id = {
-        task.id: task for task in load_tasks(tasks_file, skip_templates_in_pilot=True)
-    }
+    tasks_by_id = {task.id: task for task in load_tasks(tasks_file, skip_templates_in_pilot=True)}
     traj_files = sorted(trajectories_dir.rglob("*.jsonl"))
     if not traj_files:
         raise FileNotFoundError(f"No trajectory .jsonl files found in {trajectories_dir}")
@@ -297,9 +295,7 @@ def score_trajectory_dir(
                     {
                         "run_config": record.run_config,
                         "model_params": record.model_params,
-                        "temperature": record.run_config.get(
-                            "temperature", default_temperature
-                        ),
+                        "temperature": record.run_config.get("temperature", default_temperature),
                     },
                     sort_keys=True,
                     separators=(",", ":"),
@@ -317,7 +313,7 @@ def score_trajectory_dir(
                             model_params=record.model_params,
                             run_config=record.run_config,
                         )
-                    except (FileNotFoundError, ValueError):
+                    except FileNotFoundError, ValueError:
                         fp_cache[cache_key] = None
                 current_fp = fp_cache[cache_key]
                 if current_fp is not None and record.run_fingerprint != current_fp:

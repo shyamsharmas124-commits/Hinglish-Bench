@@ -185,9 +185,7 @@ class DashboardManager:
                 "task_file": str(dataset.relative_to(self.workspace)).replace("\\", "/"),
                 "task_file_sha256": hashlib.sha256(dataset.read_bytes()).hexdigest(),
                 "seed_file_sha256": {
-                    resolve_seed_path(
-                        service, task.seed_id_for_service(service), self.seeds_dir
-                    )
+                    resolve_seed_path(service, task.seed_id_for_service(service), self.seeds_dir)
                     .relative_to(self.seeds_dir)
                     .as_posix(): hashlib.sha256(
                         resolve_seed_path(
@@ -261,10 +259,18 @@ class DashboardManager:
                 progress_callback=self._push,
                 control=control,
             )
-            scored = score_trajectory_dir(run_dir, dataset, seeds_dir=self.seeds_dir) if paths else None
+            scored = (
+                score_trajectory_dir(run_dir, dataset, seeds_dir=self.seeds_dir) if paths else None
+            )
             errors = [
                 item.model_dump(mode="json")
-                for item in ([*(scored.runs if scored else []), *(scored.error_runs if scored else []), *(scored.aborted_runs if scored else [])])
+                for item in (
+                    [
+                        *(scored.runs if scored else []),
+                        *(scored.error_runs if scored else []),
+                        *(scored.aborted_runs if scored else []),
+                    ]
+                )
             ]
             final_status = "cancelled" if control.cancelled else "completed"
             if self._snapshot.get("budget_exceeded"):
@@ -354,13 +360,11 @@ class DashboardManager:
             count, errors = validate_tasks_file(path, seeds_dir=self.seeds_dir)
             is_template_collection = path.name.casefold() == "templates.jsonl"
             if not errors and count:
-                try:
+                with contextlib.suppress(ValueError, OSError):
                     is_template_collection = is_template_collection or any(
                         task.id.startswith("tmpl-")
                         for task in load_tasks(path, skip_templates_in_pilot=True)
                     )
-                except (ValueError, OSError):
-                    pass
             result.append(
                 {
                     "path": relative,
@@ -402,7 +406,9 @@ class DashboardManager:
         dataset_key = Path(relative).as_posix()
         reviews: dict[str, dict[str, Any]] = {}
         for task in tasks:
-            raw_review = stored_reviews.get(self._review_key(dataset_key, task.id)) or stored_reviews.get(task.id, {})
+            raw_review = stored_reviews.get(
+                self._review_key(dataset_key, task.id)
+            ) or stored_reviews.get(task.id, {})
             review = raw_review if isinstance(raw_review, dict) else {}
             current_hash = hashlib.sha256(task.model_dump_json().encode("utf-8")).hexdigest()
             approved_hash = review.get("approved_task_sha256")
@@ -419,8 +425,7 @@ class DashboardManager:
             if reviews[task.id].get("status") == "approved"
             and not reviews[task.id].get("stale")
             and isinstance(reviews[task.id].get("reviewer_id"), str)
-            and reviews[task.id]["reviewer_id"].casefold()
-            != task.annotator_id.casefold()
+            and reviews[task.id]["reviewer_id"].casefold() != task.annotator_id.casefold()
         )
         return {
             "dataset": relative,
@@ -456,7 +461,10 @@ class DashboardManager:
         existing = load_tasks(task_file) if task_file.exists() else []
         replacement = {item.id: item for item in existing}
         replacement[task.id] = task
-        rows = [item.model_dump_json() for item in sorted(replacement.values(), key=lambda item: item.id)]
+        rows = [
+            item.model_dump_json()
+            for item in sorted(replacement.values(), key=lambda item: item.id)
+        ]
         self._atomic_write(task_file, "\n".join(rows) + "\n")
         self.review_task(
             {
@@ -484,7 +492,9 @@ class DashboardManager:
             or reviewer_id.casefold() in {"tbd", "unknown"}
             or reviewer_id.casefold() == task.annotator_id.casefold()
         ):
-            raise ValueError("Approval requires an identified reviewer different from the annotator")
+            raise ValueError(
+                "Approval requires an identified reviewer different from the annotator"
+            )
         if status == "approved":
             if not dataset:
                 raise ValueError("Approval must name the dataset containing this task")
@@ -511,9 +521,7 @@ class DashboardManager:
                 raise ValueError("Gold replay failed: " + "; ".join(reasons))
         reviews = self._reviews()
         review_key = (
-            self._review_key(Path(str(dataset)).as_posix(), task_id)
-            if dataset
-            else task_id
+            self._review_key(Path(str(dataset)).as_posix(), task_id) if dataset else task_id
         )
         previous_review = reviews.get(review_key)
         review_record: dict[str, Any] = {
@@ -545,7 +553,7 @@ class DashboardManager:
                 for task in load_tasks(path, skip_templates_in_pilot=True):
                     if task.id == task_id:
                         return task
-            except (ValueError, OSError):
+            except ValueError, OSError:
                 continue
         raise FileNotFoundError(f"Task not found: {task_id}")
 
@@ -555,7 +563,7 @@ class DashboardManager:
             return {}
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             return {}
         return value if isinstance(value, dict) else {}
 
@@ -604,7 +612,7 @@ class DashboardManager:
             if manifest_path.exists():
                 try:
                     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                except OSError, json.JSONDecodeError:
                     manifest = {"run_id": path.name, "status": "manifest-error"}
             else:
                 manifest = {"run_id": path.name, "status": "legacy"}
@@ -728,7 +736,10 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:",
+            (
+                "default-src 'self'; connect-src 'self'; script-src 'self'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+            ),
         )
         for name, value in (extra_headers or {}).items():
             self.send_header(name, value)
@@ -802,9 +813,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                             else "repository estimate"
                         ),
                         "pricing_checked_at": (
-                            None
-                            if model_id in config.model_pricing_usd_per_1m
-                            else "2026-12-06"
+                            None if model_id in config.model_pricing_usd_per_1m else "2026-12-06"
                         ),
                         "tool_calling_support": (
                             "harness integration available; verify the selected model"
@@ -815,13 +824,18 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 return self._json(
                     {
                         "models": catalog,
-                        "source": "Repository token-pricing estimates; prices checked 2026-12-06. Verify provider pricing before budgeting.",
+                        "source": (
+                            "Repository token-pricing estimates; prices checked 2026-12-06. "
+                            "Verify provider pricing before budgeting."
+                        ),
                     }
                 )
             if request.path == "/api/datasets":
                 return self._json(self.manager.datasets())
             if request.path == "/api/coverage":
-                return self._json(self.manager.coverage(query.get("dataset", ["data/pilot/tasks.jsonl"])[0]))
+                return self._json(
+                    self.manager.coverage(query.get("dataset", ["data/pilot/tasks.jsonl"])[0])
+                )
             if request.path == "/api/run":
                 return self._json(self.manager.run_snapshot())
             if request.path == "/api/runs":
@@ -850,14 +864,42 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 score = self.manager.score_run(query.get("run_id", [""])[0])
                 stream = io.StringIO()
                 writer = csv.writer(stream)
-                writer.writerow(["model_id", "task_id", "lang", "run_index", "status", "passed", "failure_cause", "latency_seconds", "retry_count", "wait_seconds"])
+                writer.writerow(
+                    [
+                        "model_id",
+                        "task_id",
+                        "lang",
+                        "run_index",
+                        "status",
+                        "passed",
+                        "failure_cause",
+                        "latency_seconds",
+                        "retry_count",
+                        "wait_seconds",
+                    ]
+                )
                 for row in score["runs"]:
-                    writer.writerow([row.get("model_id"), row.get("task_id"), row.get("lang"), row.get("run_index"), row.get("status"), row.get("passed"), row.get("failure_cause"), row.get("latency_seconds"), row.get("retry_count"), row.get("wait_seconds")])
+                    writer.writerow(
+                        [
+                            row.get("model_id"),
+                            row.get("task_id"),
+                            row.get("lang"),
+                            row.get("run_index"),
+                            row.get("status"),
+                            row.get("passed"),
+                            row.get("failure_cause"),
+                            row.get("latency_seconds"),
+                            row.get("retry_count"),
+                            row.get("wait_seconds"),
+                        ]
+                    )
                 return self._send(
                     200,
                     stream.getvalue().encode("utf-8"),
                     "text/csv; charset=utf-8",
-                    extra_headers={"Content-Disposition": 'attachment; filename="benchmark-results.csv"'},
+                    extra_headers={
+                        "Content-Disposition": 'attachment; filename="benchmark-results.csv"'
+                    },
                 )
             if request.path == "/api/export.redacted":
                 score = self.manager.score_run(query.get("run_id", [""])[0])
@@ -877,7 +919,9 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 for row in score["runs"]:
                     cause = row.get("failure_cause")
                     if cause:
-                        redacted["failures_by_cause"][cause] = redacted["failures_by_cause"].get(cause, 0) + 1
+                        redacted["failures_by_cause"][cause] = (
+                            redacted["failures_by_cause"].get(cause, 0) + 1
+                        )
                 return self._json(redacted)
             if request.path == "/api/export.tasks":
                 dataset = self.manager._data_path(query.get("dataset", [""])[0])
@@ -950,13 +994,17 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                         200,
                         content,
                         "text/markdown; charset=utf-8",
-                        extra_headers={"Content-Disposition": 'attachment; filename="benchmark-report.md"'},
+                        extra_headers={
+                            "Content-Disposition": 'attachment; filename="benchmark-report.md"'
+                        },
                     )
                 return self._send(
                     200,
                     (report.model_dump_json(indent=2) + "\n").encode("utf-8"),
                     "application/json; charset=utf-8",
-                    extra_headers={"Content-Disposition": 'attachment; filename="benchmark-report.json"'},
+                    extra_headers={
+                        "Content-Disposition": 'attachment; filename="benchmark-report.json"'
+                    },
                 )
             self._json({"error": "Not found"}, status=404)
         except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
@@ -996,10 +1044,13 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 if task_count == 0:
                     raise ValueError("Import file contains no benchmark tasks")
                 raw_stem = Path(filename).stem.casefold()
-                safe_stem = "".join(
-                    character if character.isalnum() or character in "-_" else "-"
-                    for character in raw_stem
-                ).strip("-_")[:60] or "dataset"
+                safe_stem = (
+                    "".join(
+                        character if character.isalnum() or character in "-_" else "-"
+                        for character in raw_stem
+                    ).strip("-_")[:60]
+                    or "dataset"
+                )
                 digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:10]
                 relative = f"data/authoring/imports/{safe_stem}-{digest}.jsonl"
                 destination = (self.manager.workspace / relative).resolve()
