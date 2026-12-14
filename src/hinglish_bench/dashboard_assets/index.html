@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Hinglish Bench</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar" aria-label="Main navigation">
+      <a class="brand" href="#overview" aria-label="Hinglish Bench home">
+        <span class="brand-mark">hb</span>
+        <span><strong>Hinglish Bench</strong><small>local workspace</small></span>
+      </a>
+      <p class="nav-label">WORKSPACE</p>
+      <nav aria-label="Primary sections">
+        <button class="nav-item active" data-view="overview"><span class="nav-icon">&#9707;</span>Overview</button>
+        <button class="nav-item" data-view="run"><span class="nav-icon">&#9654;</span>Run benchmark</button>
+        <button class="nav-item" data-view="results"><span class="nav-icon">&#9636;</span>Results &amp; report</button>
+        <button class="nav-item" data-view="tasks"><span class="nav-icon">&#9998;</span>Tasks &amp; review</button>
+        <button class="nav-item" data-view="datasets"><span class="nav-icon">&#9638;</span>Datasets</button>
+        <button class="nav-item" data-view="settings"><span class="nav-icon">&#9881;</span>Settings</button>
+      </nav>
+      <div class="sidebar-bottom">
+        <span class="local-badge"><i></i>Local only</span>
+        <small>Files stay in this workspace.<br>Provider calls use your configured API keys.</small>
+      </div>
+    </aside>
+    <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+    <div class="content-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-button mobile-nav" id="mobile-nav-toggle" aria-label="Toggle navigation" aria-expanded="false">&#9776;</button>
+          <div class="breadcrumbs"><span>Workspace</span><b>/</b><strong id="page-name">Overview</strong></div>
+        </div>
+        <div class="topbar-right">
+          <button class="btn small quiet" id="cmd-palette-btn" title="Quick jump (Ctrl+K or /)">Jump &#8984;K</button>
+          <span id="global-run-status" class="status-pill idle">No active run</span>
+          <button class="icon-button" id="theme-toggle" aria-label="Toggle color theme" title="Toggle dark/light theme">&#9680;</button>
+          <button class="icon-button" id="refresh-button" aria-label="Refresh view" title="Refresh">&#8635;</button>
+        </div>
+      </header>
+      <main id="main" tabindex="-1"><div class="loading"><span class="spinner"></span>Loading workspace&#8230;</div></main>
+    </div>
+  </div>
+  <div id="drawer-host" class="drawer-host" hidden></div>
+  <div id="cmd-palette" class="cmd-backdrop" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

@@ -70,6 +70,7 @@ class AgentState(BaseModel):
     wait_seconds: float = 0.0
     retry_wait_seconds: float = 0.0
     pacing_wait_seconds: float = 0.0
+    paused_seconds: float = 0.0
     terminated_reason: str | None = None
 
 
@@ -89,6 +90,7 @@ class RequestPacer:
         self._last_request_at: float | None = None
         self.request_count = 0
         self.total_slept_seconds = 0.0
+        self.last_paused_seconds = 0.0
 
     @property
     def min_interval_seconds(self) -> float:
@@ -102,6 +104,7 @@ class RequestPacer:
         clock = self._clock_fn or time.monotonic
         sleep = self._sleep_fn or time.sleep
         slept = 0.0
+        paused = 0.0
         interval = self.min_interval_seconds
         if interval > 0 and self._last_request_at is not None:
             now = clock()
@@ -112,9 +115,10 @@ class RequestPacer:
                     slept = remaining
                 else:
                     started = clock()
-                    control.wait(remaining)
-                    slept = max(0.0, clock() - started)
+                    _, paused = control.wait_timed(remaining)
+                    slept = max(0.0, (clock() - started) - paused)
                 self.total_slept_seconds += slept
+        self.last_paused_seconds = paused
         self._last_request_at = clock()
         self.request_count += 1
         return slept
@@ -165,6 +169,7 @@ def build_agent_graph(
         call_retries = 0
         call_wait = 0.0
         call_pacing_wait = 0.0
+        call_paused = 0.0
         transient_attempt = 0
         rate_limit_attempt = 0
         pure_model_seconds = 0.0
@@ -176,9 +181,10 @@ def build_agent_graph(
                 step=next_step,
                 model_seconds=round(pure_model_seconds, 4),
                 retries=call_retries,
-                wait_seconds=round(call_wait + call_pacing_wait, 4),
+                wait_seconds=round(call_wait, 4),
                 retry_wait_seconds=round(call_wait, 4),
                 pacing_wait_seconds=round(call_pacing_wait, 4),
+                paused_seconds=round(call_paused, 4),
             )
             return {
                 "status": "aborted",
@@ -189,21 +195,26 @@ def build_agent_graph(
                 "model_calls": [*state.model_calls, timing],
                 "model_seconds": round(state.model_seconds + pure_model_seconds, 4),
                 "retry_count": state.retry_count + call_retries,
-                "wait_seconds": round(state.wait_seconds + call_wait + call_pacing_wait, 4),
+                "wait_seconds": round(state.wait_seconds + call_wait, 4),
                 "retry_wait_seconds": round(state.retry_wait_seconds + call_wait, 4),
                 "pacing_wait_seconds": round(state.pacing_wait_seconds + call_pacing_wait, 4),
+                "paused_seconds": round(state.paused_seconds + call_paused, 4),
                 "step_count": next_step,
             }
 
         while True:
-            if control is not None and not control.checkpoint():
-                return cancelled_result()
+            if control is not None:
+                ok, paused_dt = control.checkpoint_timed()
+                call_paused += paused_dt
+                if not ok:
+                    return cancelled_result()
             if progress_callback is not None:
                 progress_callback(
                     {"event": "model_attempt", "step": next_step, "attempt": call_retries + 1}
                 )
             pacing_wait = active_pacer.acquire(control=control)
             call_pacing_wait += pacing_wait
+            call_paused += active_pacer.last_paused_seconds
             if progress_callback is not None and pacing_wait > 0:
                 progress_callback(
                     {
@@ -212,8 +223,11 @@ def build_agent_graph(
                         "wait_seconds": round(pacing_wait, 4),
                     }
                 )
-            if control is not None and not control.checkpoint():
-                return cancelled_result()
+            if control is not None:
+                ok, paused_dt = control.checkpoint_timed()
+                call_paused += paused_dt
+                if not ok:
+                    return cancelled_result()
             t0 = time.perf_counter()
             try:
                 response = active_bound.invoke(call_messages)
@@ -256,8 +270,11 @@ def build_agent_graph(
                                 call_wait += backoff
                             else:
                                 started = time.perf_counter()
-                                control.wait(backoff)
-                                call_wait += time.perf_counter() - started
+                                ok, paused_dt = control.wait_timed(backoff)
+                                call_paused += paused_dt
+                                call_wait += max(0.0, (time.perf_counter() - started) - paused_dt)
+                                if not ok:
+                                    return cancelled_result()
                         if progress_callback is not None:
                             progress_callback(
                                 {
@@ -281,8 +298,11 @@ def build_agent_graph(
                             call_wait += backoff
                         else:
                             started = time.perf_counter()
-                            control.wait(backoff)
-                            call_wait += time.perf_counter() - started
+                            ok, paused_dt = control.wait_timed(backoff)
+                            call_paused += paused_dt
+                            call_wait += max(0.0, (time.perf_counter() - started) - paused_dt)
+                            if not ok:
+                                return cancelled_result()
                     if progress_callback is not None:
                         progress_callback(
                             {
@@ -303,16 +323,18 @@ def build_agent_graph(
             step=next_step,
             model_seconds=round(pure_model_seconds, 4),
             retries=call_retries,
-            wait_seconds=round(call_wait + call_pacing_wait, 4),
+            wait_seconds=round(call_wait, 4),
             retry_wait_seconds=round(call_wait, 4),
             pacing_wait_seconds=round(call_pacing_wait, 4),
+            paused_seconds=round(call_paused, 4),
         )
         updated_calls = [*state.model_calls, timing]
         total_model_sec = round(state.model_seconds + pure_model_seconds, 4)
         total_retries = state.retry_count + call_retries
         total_retry_wait = round(state.retry_wait_seconds + call_wait, 4)
         total_pacing_wait = round(state.pacing_wait_seconds + call_pacing_wait, 4)
-        total_wait = round(total_retry_wait + total_pacing_wait, 4)
+        total_wait = total_retry_wait
+        total_paused = round(state.paused_seconds + call_paused, 4)
 
         if last_error is not None or response is None:
             err_text = (
@@ -341,6 +363,7 @@ def build_agent_graph(
                 "wait_seconds": total_wait,
                 "retry_wait_seconds": total_retry_wait,
                 "pacing_wait_seconds": total_pacing_wait,
+                "paused_seconds": total_paused,
                 "terminated_reason": err_type,
             }
             if not has_system:
@@ -378,6 +401,7 @@ def build_agent_graph(
             "wait_seconds": total_wait,
             "retry_wait_seconds": total_retry_wait,
             "pacing_wait_seconds": total_pacing_wait,
+            "paused_seconds": total_paused,
             "terminated_reason": reason,
         }
 

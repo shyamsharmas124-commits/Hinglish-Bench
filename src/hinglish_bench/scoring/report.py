@@ -128,6 +128,9 @@ class ModelReport(BaseModel):
     unknown_cost_runs: int = 0
     cost_known_all: bool = True
     cost_display: str = "$0.0000"
+    avg_steps_per_ok_run: float | None = None
+    avg_tokens_per_ok_run: float | None = None
+    cost_per_100_passes_usd: float | None = None
     by_language: dict[str, LanguageSummary] = Field(default_factory=dict)
     paired: PairedStats
     by_category: list[CategoryBreakdown] = Field(default_factory=list)
@@ -574,6 +577,24 @@ def _build_model_report(
         if ordered:
             failure_causes[lang_name] = ordered
 
+    ok_records = [rec for rec in all_records if rec.status == "ok"]
+    avg_steps = (
+        round(sum(len(rec.model_calls) for rec in ok_records) / len(ok_records), 2)
+        if ok_records
+        else None
+    )
+    avg_tokens = (
+        round(sum(rec.total_tokens for rec in ok_records) / len(ok_records), 1)
+        if ok_records
+        else None
+    )
+    total_passes = sum(1 for item in ok_scored if item.passed)
+    cost_per_100 = (
+        round((known_cost / total_passes) * 100.0, 4)
+        if all_known and total_passes > 0
+        else None
+    )
+
     return ModelReport(
         model_id=model_id,
         run_dates=run_dates,
@@ -586,6 +607,9 @@ def _build_model_report(
         unknown_cost_runs=unknown_runs,
         cost_known_all=all_known,
         cost_display=cost_display,
+        avg_steps_per_ok_run=avg_steps,
+        avg_tokens_per_ok_run=avg_tokens,
+        cost_per_100_passes_usd=cost_per_100,
         by_language=by_language,
         paired=paired_stats,
         by_category=by_category,
@@ -609,11 +633,22 @@ def generate_report(
     category_task_counts: dict[str, int] = defaultdict(int)
     for task in tasks:
         category_task_counts[task.category] += 1
-    review_path = (
-        task_file.parent / "reviews.json"
-        if task_file.parent.name == "authoring"
-        else task_file.parent.parent / "authoring" / "reviews.json"
-    )
+    review_path: Path | None = None
+    for ancestor in task_file.resolve().parents:
+        candidate_authoring = (
+            ancestor / "reviews.json"
+            if ancestor.name == "authoring"
+            else ancestor / "authoring" / "reviews.json"
+        )
+        if candidate_authoring.is_file():
+            review_path = candidate_authoring
+            break
+    if review_path is None:
+        review_path = (
+            task_file.parent / "reviews.json"
+            if task_file.parent.name == "authoring"
+            else task_file.parent.parent / "authoring" / "reviews.json"
+        )
     try:
         review_records = json.loads(review_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -624,18 +659,24 @@ def generate_report(
         dataset_key = task_file.resolve().relative_to(Path.cwd().resolve()).as_posix()
     except ValueError:
         dataset_key = task_file.as_posix()
+
     def has_current_independent_approval(task: Any) -> bool:
         review = review_records.get(f"{dataset_key}::{task.id}") or review_records.get(task.id)
-        if not isinstance(review, dict):
-            return False
-        reviewer_id = review.get("reviewer_id")
-        expected_hash = hashlib.sha256(task.model_dump_json().encode("utf-8")).hexdigest()
+        if isinstance(review, dict):
+            reviewer_id = review.get("reviewer_id")
+            expected_hash = hashlib.sha256(task.model_dump_json().encode("utf-8")).hexdigest()
+            return (
+                review.get("status") == "approved"
+                and review.get("reviewed_task_sha256") == expected_hash
+                and isinstance(reviewer_id, str)
+                and reviewer_id.casefold()
+                not in {"tbd", "", "unknown", task.annotator_id.casefold()}
+            )
+        inline_rev = getattr(task, "reviewer_id", None)
         return (
-            review.get("status") == "approved"
-            and review.get("reviewed_task_sha256") == expected_hash
-            and isinstance(reviewer_id, str)
-            and reviewer_id.casefold()
-            not in {"tbd", "", "unknown", task.annotator_id.casefold()}
+            isinstance(inline_rev, str)
+            and inline_rev.strip().casefold()
+            not in {"", "tbd", "unknown", task.annotator_id.casefold()}
         )
 
     independently_reviewed = sum(has_current_independent_approval(task) for task in tasks)

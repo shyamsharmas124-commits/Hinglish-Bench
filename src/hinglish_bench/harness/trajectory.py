@@ -26,6 +26,7 @@ class ModelCallTiming(BaseModel):
     wait_seconds: float = Field(default=0.0, ge=0.0)
     retry_wait_seconds: float = Field(default=0.0, ge=0.0)
     pacing_wait_seconds: float = Field(default=0.0, ge=0.0)
+    paused_seconds: float = Field(default=0.0, ge=0.0)
 
 
 class TrajectoryRecord(BaseModel):
@@ -53,6 +54,7 @@ class TrajectoryRecord(BaseModel):
     wait_seconds: float = Field(default=0.0, ge=0.0)
     retry_wait_seconds: float = Field(default=0.0, ge=0.0)
     pacing_wait_seconds: float = Field(default=0.0, ge=0.0)
+    paused_seconds: float = Field(default=0.0, ge=0.0)
     cost_usd: float | None = Field(default=None, ge=0.0)
     cost_known: bool = True
     cost_note: str | None = None

@@ -6,7 +6,7 @@ import hashlib
 import re
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -178,6 +178,7 @@ def run_benchmark(
     pacer: RequestPacer | None = None,
     progress_callback: ProgressCallback | None = None,
     control: RunControl | None = None,
+    task_ids: Sequence[str] | None = None,
 ) -> list[Path]:
     """Run all tasks in `task_file` and write one trajectory JSONL + state dump per run."""
     if runs < 1:
@@ -194,6 +195,11 @@ def run_benchmark(
         raise ValueError(
             f"Task preflight count mismatch: loaded {len(tasks)}, validated {validation_count}"
         )
+    if task_ids is not None:
+        wanted = {item.strip() for item in task_ids if item.strip()}
+        tasks = [task for task in tasks if task.id in wanted]
+        if not tasks:
+            raise ValueError("No matching tasks found for requested task_ids")
     factory = model_factory or create_chat_model
     initial_temp_applied = True
     try:
@@ -264,10 +270,6 @@ def run_benchmark(
             }
             if progress_callback is not None:
                 progress_callback(progress_event)
-            emit(
-                f"[{task_index}/{len(tasks)}] Starting task={task.id} "
-                f"lang={lang} run={run_index + 1}/{runs}"
-            )
             stem = f"{safe_model}__{task.id}__{lang}__run{run_index}"
             traj_path = output_dir / f"{stem}.jsonl"
             state_path = output_dir / f"{stem}.state.json"
@@ -362,14 +364,20 @@ def run_benchmark(
                     primary_clock = next(iter(services.values())).clock
                     system_prompt = build_system_prompt(primary_clock)
                     progress_turn = {"turn_index": 1, "turn_count": len(utterances)}
+                    graph_callback: ProgressCallback | None = None
+                    if progress_callback is not None:
+                        base_event = dict(progress_event)
+                        turn_state = progress_turn
+                        cb = progress_callback
 
-                    def report_turn_progress(
-                        event: dict[str, Any],
-                        progress_event: dict[str, Any] = progress_event,
-                        progress_turn: dict[str, int] = progress_turn,
-                    ) -> None:
-                        if progress_callback is not None:
-                            progress_callback({**progress_event, **progress_turn, **event})
+                        def graph_callback(
+                            event: dict[str, Any],
+                            *,
+                            _base: dict[str, Any] = base_event,
+                            _turn: dict[str, int] = turn_state,
+                            _cb: ProgressCallback = cb,
+                        ) -> None:
+                            _cb({**_base, **_turn, **event})
 
                     graph = build_agent_graph(
                         model=model,
@@ -384,9 +392,7 @@ def run_benchmark(
                         max_requests_per_minute=cfg.max_requests_per_minute,
                         pacer=active_pacer,
                         control=control,
-                        progress_callback=(
-                            report_turn_progress if progress_callback is not None else None
-                        ),
+                        progress_callback=graph_callback,
                     )
 
                     start = time.perf_counter()
@@ -401,11 +407,15 @@ def run_benchmark(
                         terminated_reason=None,
                     )
                     final_graph_state: dict[str, Any] = graph.invoke(graph_state)
+                    truncated_before_follow_up = False
                     for turn_index, follow_up in enumerate(utterances[1:], start=2):
                         if (
                             final_graph_state.get("status", "ok") != "ok"
                             or final_graph_state.get("terminated_reason") == "max_steps_reached"
                         ):
+                            truncated_before_follow_up = (
+                                final_graph_state.get("terminated_reason") == "max_steps_reached"
+                            )
                             break
                         progress_turn["turn_index"] = turn_index
                         graph_state = AgentState(
@@ -429,10 +439,15 @@ def run_benchmark(
                             pacing_wait_seconds=float(
                                 final_graph_state.get("pacing_wait_seconds", 0.0)
                             ),
+                            paused_seconds=float(final_graph_state.get("paused_seconds", 0.0)),
                             terminated_reason=None,
                         )
                         final_graph_state = graph.invoke(graph_state)
-                    latency = time.perf_counter() - start
+                    paused_seconds = float(final_graph_state.get("paused_seconds", 0.0))
+                    latency = max(0.0, (time.perf_counter() - start) - paused_seconds)
+                    terminated_reason = final_graph_state.get("terminated_reason")
+                    if truncated_before_follow_up:
+                        terminated_reason = "max_steps_reached_follow_up_skipped"
 
                     messages: list[BaseMessage] = list(final_graph_state["messages"])
                     tool_calls, tool_results, in_tok, out_tok, tot_tok = (
@@ -486,13 +501,14 @@ def run_benchmark(
                 wait_seconds=round(wait_seconds, 4),
                 retry_wait_seconds=round(retry_wait_seconds, 4),
                 pacing_wait_seconds=round(pacing_wait_seconds, 4),
+                paused_seconds=round(paused_seconds, 4),
                 cost_usd=cost_usd,
                 cost_known=cost_known,
                 cost_note=cost_note,
                 model_params=model_params,
                 run_config=run_config,
                 temperature_applied=temp_applied,
-                terminated_reason=final_graph_state.get("terminated_reason"),
+                terminated_reason=terminated_reason,
             )
             state_record = StateDumpRecord(
                 model_id=model_name,
@@ -519,13 +535,10 @@ def run_benchmark(
                         "latency_seconds": round(latency, 4),
                         "retry_count": retry_count,
                         "wait_seconds": round(wait_seconds, 4),
+                        "paused_seconds": round(paused_seconds, 4),
                         "known_cost_usd": cumulative_cost,
                     }
                 )
-            emit(
-                f"[{task_index}/{len(tasks)}] Finished task={task.id} run={run_index + 1}/{runs} "
-                f"status={run_status} latency={latency:.2f}s retries={retry_count}"
-            )
 
             if cumulative_cost > cfg.budget_cap_usd:
                 budget_exceeded = True
@@ -586,29 +599,58 @@ def _public_run_config(model_name: str, config: BenchmarkConfig) -> dict[str, An
 def _redact_public_value(value: Any, *, key: str = "") -> Any:
     """Remove credential-like values before settings enter run artifacts or browser APIs."""
     normalized_key = "".join(character for character in key.casefold() if character.isalnum())
+    allowed_token_keys = frozenset(
+        {
+            "maxtokens",
+            "maxcompletiontokens",
+            "maxoutputtokens",
+            "mintokens",
+            "stoptoken",
+            "stoptokens",
+            "stoptokenids",
+            "tokenbudget",
+            "tokenizer",
+        }
+    )
+    secret_exact_keys = frozenset(
+        {
+            "key",
+            "token",
+            "auth",
+            "authentication",
+            "authorization",
+            "bearer",
+            "cookie",
+            "cookies",
+            "sessionid",
+        }
+    )
     secret_markers = (
         "apikey",
         "privatekey",
         "accesskey",
         "clientkey",
         "signingkey",
+        "secret",
+        "password",
+        "credential",
+        "authorization",
         "authheader",
         "authkey",
         "authsecret",
         "authtoken",
         "authvalue",
-        "token",
-        "password",
-        "secret",
-        "credential",
-        "authorization",
-        "bearer",
-        "cookie",
+        "accesstoken",
+        "refreshtoken",
+        "bearertoken",
+        "idtoken",
         "sessionid",
     )
-    if normalized_key in {"auth", "authentication"} or any(
-        marker in normalized_key for marker in secret_markers
-    ):
+    is_secret_key = normalized_key not in allowed_token_keys and (
+        normalized_key in secret_exact_keys
+        or any(marker in normalized_key for marker in secret_markers)
+    )
+    if is_secret_key:
         return "<redacted>" if value is not None else None
     if isinstance(value, dict):
         return {
@@ -616,7 +658,11 @@ def _redact_public_value(value: Any, *, key: str = "") -> Any:
         }
     if isinstance(value, list):
         return [_redact_public_value(item, key=key) for item in value]
-    if isinstance(value, str) and normalized_key.endswith("baseurl"):
+    is_url_value = isinstance(value, str) and (
+        normalized_key.endswith("baseurl")
+        or value.lstrip().casefold().startswith(("http://", "https://"))
+    )
+    if is_url_value:
         try:
             parsed = urlsplit(value)
         except ValueError:
@@ -634,14 +680,8 @@ def _redact_public_value(value: Any, *, key: str = "") -> Any:
                 normalized_name = "".join(
                     character for character in name.casefold() if character.isalnum()
                 )
-                is_secret = (
-                    normalized_name == "key"
-                    or normalized_name
-                    in {
-                        "auth",
-                        "authentication",
-                    }
-                    or any(marker in normalized_name for marker in secret_markers)
+                is_secret = normalized_name in secret_exact_keys or any(
+                    marker in normalized_name for marker in secret_markers
                 )
                 values.append((name, "<redacted>" if is_secret else item))
             return urlencode(values)
@@ -684,8 +724,6 @@ def replay_gold_tasks(
 ) -> list[ScoredRun]:
     """Execute `gold_tool_calls` against reset services and score every replayable task."""
     tasks = load_tasks(task_file, skip_templates_in_pilot=True)
-    if any(task.id.startswith("tmpl-") for task in tasks):
-        raise ValueError("Template examples cannot be replayed as benchmark tasks")
     results: list[ScoredRun] = []
 
     for task in tasks:
@@ -714,43 +752,74 @@ def replay_gold_tasks(
                     for tool in svc.get_tools():
                         tools_map[tool.name] = tool
 
-                messages: list[BaseMessage] = [HumanMessage(content=task.utterance_hinglish_roman)]
+                total_turns = 1 + len(task.follow_up_turns)
+                turn_utterances = [
+                    task.utterance_hinglish_roman,
+                    *(turn.utterance_hinglish_roman for turn in task.follow_up_turns),
+                ]
+                messages: list[BaseMessage] = []
                 recorded_tool_calls: list[dict[str, Any]] = []
                 exec_errors: list[str] = []
+                global_call_idx = 0
 
-                for idx, gold_call in enumerate(task.gold_tool_calls):
-                    call_id = f"gold-{idx + 1}"
-                    tool = tools_map.get(gold_call.tool)
-                    if tool is None:
-                        exec_errors.append(
-                            f"Gold tool '{gold_call.tool}' not available in services "
-                            f"{task.services}"
+                invalid_turns = [
+                    gc.turn
+                    for gc in task.gold_tool_calls
+                    if gc.turn is not None and gc.turn > total_turns
+                ]
+                if invalid_turns:
+                    exec_errors.append(
+                        f"Gold tool call references turn {max(invalid_turns)} "
+                        f"exceeding task turn count ({total_turns})"
+                    )
+
+                for turn_idx in range(1, total_turns + 1):
+                    messages.append(HumanMessage(content=turn_utterances[turn_idx - 1]))
+                    turn_calls = [
+                        gc
+                        for gc in task.gold_tool_calls
+                        if (gc.turn if gc.turn is not None else 1) == turn_idx
+                    ]
+                    for gold_call in turn_calls:
+                        global_call_idx += 1
+                        call_id = f"gold-{global_call_idx}"
+                        tool = tools_map.get(gold_call.tool)
+                        if tool is None:
+                            exec_errors.append(
+                                f"Gold tool '{gold_call.tool}' not available in services "
+                                f"{task.services}"
+                            )
+                            break
+
+                        args_copy = dict(gold_call.args)
+                        messages.append(
+                            AIMessage(
+                                content="",
+                                tool_calls=[
+                                    {"name": gold_call.tool, "args": args_copy, "id": call_id}
+                                ],
+                            )
                         )
+                        recorded_tool_calls.append(
+                            {"name": gold_call.tool, "args": args_copy, "id": call_id}
+                        )
+
+                        try:
+                            out = tool.invoke(args_copy)
+                        except Exception as exc:  # noqa: BLE001
+                            exec_errors.append(
+                                f"Gold tool '{gold_call.tool}' raised {type(exc).__name__}: {exc}"
+                            )
+                            break
+
+                        content = out.model_dump_json() if isinstance(out, BaseModel) else str(out)
+                        messages.append(
+                            ToolMessage(content=content, name=gold_call.tool, tool_call_id=call_id)
+                        )
+                    if exec_errors:
                         break
-
-                    args_copy = dict(gold_call.args)
-                    messages.append(
-                        AIMessage(
-                            content="",
-                            tool_calls=[{"name": gold_call.tool, "args": args_copy, "id": call_id}],
-                        )
-                    )
-                    recorded_tool_calls.append(
-                        {"name": gold_call.tool, "args": args_copy, "id": call_id}
-                    )
-
-                    try:
-                        out = tool.invoke(args_copy)
-                    except Exception as exc:  # noqa: BLE001
-                        exec_errors.append(
-                            f"Gold tool '{gold_call.tool}' raised {type(exc).__name__}: {exc}"
-                        )
-                        break
-
-                    content = out.model_dump_json() if isinstance(out, BaseModel) else str(out)
-                    messages.append(
-                        ToolMessage(content=content, name=gold_call.tool, tool_call_id=call_id)
-                    )
+                    if turn_idx < total_turns:
+                        messages.append(AIMessage(content="(follow-up turn checkpoint)"))
 
                 final_state = {name: svc.dump_state() for name, svc in services.items()}
             finally:

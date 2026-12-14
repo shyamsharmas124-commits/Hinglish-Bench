@@ -124,6 +124,7 @@ Book seats for `passenger_ids` on `train_no` for `date` (`YYYY-MM-DD`). Incremen
   - `UnknownTrain`
   - `InvalidTravelClass`
   - `InvalidDate`
+  - `ScheduleNotFound`
   - `InvalidPassengers`
   - `UnknownPassenger`
   - `IdempotencyKeyConflict`

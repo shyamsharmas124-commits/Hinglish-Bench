@@ -31,6 +31,7 @@ INVENTED_ARG_ERROR_TYPES: frozenset[str] = frozenset(
         "UnknownPayee",
         "InvalidTravelClass",
         "InvalidDate",
+        "ScheduleNotFound",
     }
 )
 
@@ -112,6 +113,7 @@ class ScoredRun(BaseModel):
     wait_seconds: float = 0.0
     retry_wait_seconds: float = 0.0
     pacing_wait_seconds: float = 0.0
+    paused_seconds: float = 0.0
     reasons: list[str] = Field(default_factory=list)
     trajectory_path: str
 
@@ -247,13 +249,17 @@ def score_trajectory_dir(
     trajectories_dir: Path,
     tasks_file: Path,
     seeds_dir: Path = DEFAULT_SEEDS_DIR,
+    *,
+    recursive: bool = False,
 ) -> ScoreReport:
     """Score all trajectory `.jsonl` files in `trajectories_dir` against `tasks_file`."""
     if not trajectories_dir.exists():
         raise FileNotFoundError(f"Trajectories directory not found: {trajectories_dir}")
 
     tasks_by_id = {task.id: task for task in load_tasks(tasks_file, skip_templates_in_pilot=True)}
-    traj_files = sorted(trajectories_dir.rglob("*.jsonl"))
+    traj_files = sorted(
+        trajectories_dir.rglob("*.jsonl") if recursive else trajectories_dir.glob("*.jsonl")
+    )
     if not traj_files:
         raise FileNotFoundError(f"No trajectory .jsonl files found in {trajectories_dir}")
 
@@ -348,6 +354,7 @@ def score_trajectory_dir(
                         wait_seconds=record.wait_seconds,
                         retry_wait_seconds=record.retry_wait_seconds,
                         pacing_wait_seconds=record.pacing_wait_seconds,
+                        paused_seconds=record.paused_seconds,
                         reasons=[record.error_message or record.error_type or "aborted"],
                         trajectory_path=str(traj_path),
                     )
@@ -375,6 +382,7 @@ def score_trajectory_dir(
                         wait_seconds=record.wait_seconds,
                         retry_wait_seconds=record.retry_wait_seconds,
                         pacing_wait_seconds=record.pacing_wait_seconds,
+                        paused_seconds=record.paused_seconds,
                         reasons=[record.error_message or "provider error"],
                         trajectory_path=str(traj_path),
                     )
@@ -400,6 +408,7 @@ def score_trajectory_dir(
                         wait_seconds=record.wait_seconds,
                         retry_wait_seconds=record.retry_wait_seconds,
                         pacing_wait_seconds=record.pacing_wait_seconds,
+                        paused_seconds=record.paused_seconds,
                         reasons=[f"Unknown task_id '{record.task_id}' not in {tasks_file}"],
                         trajectory_path=str(traj_path),
                     )
@@ -464,6 +473,7 @@ def score_trajectory_dir(
                     wait_seconds=record.wait_seconds,
                     retry_wait_seconds=record.retry_wait_seconds,
                     pacing_wait_seconds=record.pacing_wait_seconds,
+                    paused_seconds=record.paused_seconds,
                     reasons=reasons,
                     trajectory_path=str(traj_path),
                 )

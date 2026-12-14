@@ -19,6 +19,7 @@ from hinglish_bench.services.railway.tools import (
     InvalidStationError,
     InvalidTravelClassError,
     ListPassengersResult,
+    ScheduleNotFoundError,
     SearchTrainsResult,
     SoldOutError,
     UnknownPassengerError,
@@ -93,7 +94,7 @@ def test_railway_read_tools_success_errors_and_no_db_writes(tmp_path: Path) -> N
             tools["get_fare"].invoke(
                 {"train_no": "MK101", "travel_class": "3A", "date": "2026-12-30"}
             ),
-            InvalidDateError,
+            ScheduleNotFoundError,
         )
 
         # check_availability success & errors

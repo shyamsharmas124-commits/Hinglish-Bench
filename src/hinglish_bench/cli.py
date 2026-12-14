@@ -67,6 +67,13 @@ def run(
             help="Skip (model, task, lang, run) entries whose trajectory exists with status=ok.",
         ),
     ] = False,
+    task_ids: Annotated[
+        str | None,
+        typer.Option(
+            "--task-ids",
+            help="Optional comma-separated subset of task IDs to execute.",
+        ),
+    ] = None,
 ) -> None:
     """Execute tasks against reset mock services and write trajectory + state files."""
     config = BenchmarkConfig.from_env()
@@ -74,6 +81,27 @@ def run(
         config = config.model_copy(update={"budget_cap_usd": budget_cap_usd})
 
     lang_literal: Language = "hinglish" if lang is LangChoice.hinglish else "english"
+    parsed_task_ids = (
+        [item.strip() for item in task_ids.split(",") if item.strip()] if task_ids else None
+    )
+
+    def _cli_progress(event: dict[str, object]) -> None:
+        ev = event.get("event")
+        if ev == "run_started":
+            typer.echo(
+                f"[{event.get('task_index')}/{event.get('task_count')}] "
+                f"Starting task={event.get('task_id')} lang={event.get('lang')} "
+                f"run={int(str(event.get('run_index', 0))) + 1}/{runs}"
+            )
+        elif ev == "run_completed":
+            typer.echo(
+                f"[{event.get('task_index')}/{event.get('task_count')}] "
+                f"Finished task={event.get('task_id')} "
+                f"run={int(str(event.get('run_index', 0))) + 1}/{runs} "
+                f"status={event.get('status')} latency={event.get('latency_seconds', 0):.2f}s "
+                f"retries={event.get('retry_count', 0)}"
+            )
+
     try:
         written = run_benchmark(
             task_file=task_file,
@@ -84,7 +112,9 @@ def run(
             seeds_dir=seeds_dir,
             config=config,
             status_callback=typer.echo,
+            progress_callback=_cli_progress,
             skip_existing=skip_existing,
+            task_ids=parsed_task_ids,
         )
     except Exception as exc:  # noqa: BLE001
         typer.echo(f"Run failed: {exc}", err=True)
@@ -137,12 +167,13 @@ def score(
             )
             detail = f"({show_detail})" if show_detail else ""
             cause_suffix = f" failure_cause={item.failure_cause}{detail}"
+        paused_suffix = f" paused={item.paused_seconds:.3f}s" if item.paused_seconds > 0 else ""
         typer.echo(
             f"[{status}]{flag_suffix} model={item.model_id} lang={item.lang} "
             f"task={item.task_id} run={item.run_index}{cause_suffix} "
             f"latency={item.latency_seconds:.3f}s model={item.model_seconds:.3f}s "
             f"retries={item.retry_count} retry_wait={item.retry_wait_seconds:.3f}s "
-            f"pacing_wait={item.pacing_wait_seconds:.3f}s | {reason_text}"
+            f"pacing_wait={item.pacing_wait_seconds:.3f}s{paused_suffix} | {reason_text}"
         )
 
     if report.error_runs:

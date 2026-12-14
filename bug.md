@@ -1,86 +1,73 @@
-# Bug Audit
+# Bug Audit Report
 
-## Scope
+Audit target: current `hinglish-bench` workspace (`ruff check .`, `ruff format --check .`, `ty check`, and `pytest` all pass: `70 passed, 17 warnings`).
+This report documents all remaining verified bugs, regressions, edge cases, and dead/incomplete wiring across the CLI, harness, scoring/reporting, dashboard backend, and modular frontend.
 
-Static review of the checked-out `hinglish-bench` repository. Findings below are tied to source locations and describe concrete failure modes or benchmark-integrity gaps. The audit did not modify implementation files, and tests were not run.
+---
 
-Severity: **P1** can corrupt, misrepresent, or silently invalidate a run; **P2** produces wrong behavior or misleading results in a narrower case; **P3** is lower-impact but still actionable.
+## P1 — Functional, Data & Concurrency Bugs
 
-## Findings
+### B-01. CLI `hinglish-bench run` prints zero per-task progress during long runs
+- **Where:** `src/hinglish_bench/cli.py:78-88`, `src/hinglish_bench/harness/runner.py:265-266`
+- **Details:** `run_benchmark` was updated to emit `run_started` / `run_completed` exclusively through `progress_callback` so `status_callback` stays limited to warnings/circuit-breaker notices. However, `cli.py:run` passes `status_callback=typer.echo` and **no `progress_callback`**, so running `hinglish-bench run` over 30–100 runs prints nothing at all until the entire run finishes (or a warning/skip occurs).
+- **Fix:** Pass a concise CLI `progress_callback` in `cli.py:run` that prints `[task_index/task_count] task=... lang=... run=...` on `run_started`/`run_completed` (only when `cli.py` invokes `run_benchmark`, keeping programmatic `status_callback` clean).
 
-### P1 — Task IDs can escape the run-output directory
+### B-02. `generate_report` resolves `reviews.json` incorrectly for `data/authoring/imports/*.jsonl` and ignores inline `task.reviewer_id`
+- **Where:** `src/hinglish_bench/scoring/report.py:612-641`
+- **Details:**
+  1. `review_path` assumes `task_file` is either directly inside `data/authoring/` (`task_file.parent.name == "authoring"`) or one directory sibling to `authoring/` (`task_file.parent.parent / "authoring" / "reviews.json"`). For imported datasets under `data/authoring/imports/<file>.jsonl`, `task_file.parent.name` is `"imports"`, so `review_path` resolves to **`data/authoring/authoring/reviews.json`** (missing file), marking every approved imported task as `"pending review"`.
+  2. `has_current_independent_approval` ignores `task.reviewer_id` when no `reviews.json` entry exists, so tasks independently reviewed directly in JSONL (e.g. via CLI/Git PR) are counted as unreviewed in reports.
+- **Fix:** Resolve `reviews.json` by locating the `data/authoring/reviews.json` ancestor/root (`task_file` relative to `data/`) and treat valid independent `task.reviewer_id` (not `TBD`/`unknown`/same as `annotator_id`) as reviewed when `reviews.json` has no overriding rejection/staleness record.
 
-`Task.id` accepts any non-empty string ([schema.py](src/hinglish_bench/tasks/schema.py#L66)), and `run_benchmark` inserts it directly into a path ([runner.py](src/hinglish_bench/harness/runner.py#L192)). A task ID containing Windows path separators and `..` segments can make the trajectory and paired state file resolve outside `output_dir`; the writers create parent folders and overwrite files. This becomes an arbitrary-file overwrite risk when a task JSONL is untrusted.
+### B-03. Open SSE streams (`/api/run/stream`) block clean server shutdown on idle
+- **Where:** `src/hinglish_bench/web.py:1313-1340`, `src/hinglish_bench/web.py:1735-1753`
+- **Details:** `_stream_run_events` loops `while True` waiting up to `15.0s` inside `manager.wait_for_snapshot_after(...)`. `DashboardManager` has no shutdown flag (`_shutting_down`) notified on server teardown, so `serve_dashboard()` / `server.shutdown()` leaves SSE handler threads sleeping until timeout.
+- **Fix:** Add `self._shutting_down = False` and `manager.close()` (setting `_shutting_down = True` and calling `self._stream_cond.notify_all()`), check `_shutting_down` inside `wait_for_snapshot_after` and `_stream_run_events`, and call `manager.close()` in `serve_dashboard()`'s `finally` block.
 
-**Fix:** constrain IDs to a safe slug alphabet and independently resolve/check every generated path stays beneath the resolved output directory. Encode or hash IDs for filenames instead of using raw values.
+### B-04. `buildLiveMatrix` cells in the Live Run Monitor have no click handler and are non-interactive `<div>`s
+- **Where:** `src/hinglish_bench/dashboard_assets/views/run.js:35-42`
+- **Details:** Completed cells in `#live-matrix-host` render `data-matrix-file` and `data-run-id` attributes, but neither `run.js` nor `app.js` binds a click listener to `[data-matrix-file]`. Clicking a completed cell does nothing, and using `<div>` prevents keyboard navigation/activation.
+- **Fix:** Render completed cells as `<button type="button" class="matrix-cell ...">` and wire `[data-matrix-file]` clicks to `openInspectorDrawer(filename, runId, dataset)`.
 
-### P1 — Duplicate task IDs silently overwrite runs
+### B-05. `views/overview.js` blocks initial page render on a synchronous 10,000-resample bootstrap `/api/report`
+- **Where:** `src/hinglish_bench/dashboard_assets/views/overview.js:10-18`
+- **Details:** `renderOverview` awaits `get('/api/report?run_id=' + runs[0].run_id)` before painting any DOM. On larger trajectory batches (`cli-root` with dozens of runs), running 10,000 scipy/numpy bootstrap resamples stalls the Overview route for several seconds on every visit or refresh.
+- **Fix:** Render Overview immediately with `/api/datasets`, `/api/runs`, `/api/run`, and `/api/coverage`, then hydrate the latest parity KPIs asynchronously (or add a `?light=1` / cached summary mode on `/api/report` that skips 10,000-resample CIs when only point estimates are needed).
 
-The loader appends every valid task without checking ID uniqueness ([loader.py](src/hinglish_bench/tasks/loader.py#L25)). Output paths are keyed by task ID and run index ([runner.py](src/hinglish_bench/harness/runner.py#L192)); the later task overwrites the earlier trajectory and state dump. Scoring also builds a dictionary keyed by task ID, keeping only the last task ([state_diff.py](src/hinglish_bench/scoring/state_diff.py#L253)). A file can validate successfully while its results are lost or scored against the wrong oracle.
+---
 
-**Fix:** reject duplicate IDs during file validation/loading before any model call or write.
+## P2 — Dashboard State, UI Wiring & Validation Bugs
 
-### P1 — The configured budget cap can be exceeded without a failure
+### B-06. `appState.mcnemarQuadrant` is dead state and `ModelReport` lacks `collapse_rule`
+- **Where:** `src/hinglish_bench/dashboard_assets/state.js:16`, `src/hinglish_bench/dashboard_assets/views/results.js:107-112, 120, 224-230`
+- **Details:**
+  - `views/results.js:120` passes `m.collapse_rule || ''` into `panel(...)`, but `collapse_rule` lives on `BenchmarkReport` (`report.collapse_rule`), not `ModelReport`, so the model panel subtitle is always blank.
+  - `appState.mcnemarQuadrant` (`state.js:16`) is never read or updated; the 2×2 McNemar quadrant cards (`Both pass`, `English only`, `Hinglish only`, `Neither`) are non-clickable `<div>`s instead of interactive filters jumping to those discordant tasks.
+  - Changing `#run-picker` (`results.js:250`) leaves `appState.selectedScoreDataset` pinned to the previous run's dataset override rather than resetting cleanly when switching runs.
 
-The cap is checked before a run using the cost accumulated from earlier runs ([runner.py](src/hinglish_bench/harness/runner.py#L200)); cost is added only after the model call finishes ([runner.py](src/hinglish_bench/harness/runner.py#L294)). If the last or only run crosses the cap, the loop ends without checking again, so the CLI reports success. A call that crosses the cap is also necessarily completed before the check can act.
+### B-07. `views/inspect.js` hides `Seed` whenever `Expected` exists and leaves `.diff-added` / `.diff-mismatch` CSS unused
+- **Where:** `src/hinglish_bench/dashboard_assets/views/inspect.js:79-97`, `src/hinglish_bench/dashboard_assets/styles.css:253-254`
+- **Details:**
+  - `renderStateDiffPane` renders only two panes: `Actual Final` and *either* `Expected` (when `eRows.length > 0`) *or* `Seed`. When an expected delta exists, the `Seed` state is hidden, making it harder to tell which rows were newly inserted vs pre-existing seed rows.
+  - `.diff-added` and `.diff-mismatch` exist in `styles.css:253-254` but are never applied in `inspect.js`; tables render as large un-highlighted JSON `<pre>` blocks.
+  - Module-level `inspectorState.twinMode` stays `true` even after stepping (`j`/`k`) to a run without `paired_twin_filename`.
 
-**Fix:** document the limit as a soft cap or add a post-run over-budget status/warning and stop before starting another run. For a hard cap, reserve a conservative per-call budget before invocation and record any unavoidable overshoot explicitly.
+### B-08. Unescaped error HTML in `app.js` and unstyled `.status-pill.cancelling`
+- **Where:** `src/hinglish_bench/dashboard_assets/app.js:64`, `src/hinglish_bench/dashboard_assets/styles.css:72-76`
+- **Details:**
+  - `main.innerHTML = `<div class="notice error">${err.message}</div>`` interpolates `err.message` directly into `innerHTML` without `esc(...)`.
+  - `web.py:495` sets `status = "cancelling"`, while `styles.css` only styles `.running`, `.completed`, `.paused`, `.partial_budget_cap`, `.error`, and `.cancelled` (leaving `cancelling` unstyled grey).
 
-### P1 — The advertised 30-task pilot contains 11 tasks
+### B-09. `replay_gold_tasks` and `replay_task_preview` ignore `expect_reply_mentions` and English twin replay
+- **Where:** `src/hinglish_bench/harness/runner.py:720-795`, `src/hinglish_bench/web.py:926-937`
+- **Details:**
+  - Both `replay_gold_tasks` and `DashboardManager.replay_task_preview` call `compare_state(...)` without `expect_reply_mentions` and synthesize only `utterance_hinglish_roman` (`AIMessage(content="")` with no final assistant reply), so `expect_reply_mentions` groups are never sanity-checked during `--replay-gold` or preview, and `utterance_english` multi-turn structure is never exercised.
+  - In `views/tasks.js:126-135`, clicking `+ New task` sets `id: "draft-001"` silently; if `draft-001` already exists in the authoring dataset, saving overwrites it without a duplicate-ID confirmation.
 
-The README, schema docstring, and tool specification call this a 30-task pilot ([README.md](README.md#L3), [schema.py](src/hinglish_bench/tasks/schema.py#L1), [tools.md](docs/tools.md#L3)), but `data/pilot/tasks.jsonl` contains 11 records. Pass rates and paired-language statistics therefore describe an 11-task set, not the stated 30-task pilot.
+### B-10. `control.cancelled` overrides `final_status` even if all tasks already completed
+- **Where:** `src/hinglish_bench/web.py:424`
+- **Details:** If a user clicks Cancel right as the final trajectory finishes, `control.cancelled` is `True` and `_run_worker` records `status: "cancelled"` in `manifest.json` even when `len(all_paths) == total` (all trajectories completed with `status="ok"`).
 
-**Fix:** either add the missing 19 reviewed tasks or change all counts and claims to 11 until the full set exists. Expose the loaded task count prominently in CLI and report output.
-
-### P2 — A task with no scoring assertions can pass vacuously
-
-The schema accepts `expected_final_state: {}` with both `expect_no_state_change` and `expect_clarification` false and no `expect_reply_mentions` ([schema.py](src/hinglish_bench/tasks/schema.py#L73)). In that case `compare_state` has no mismatch to check and returns pass unless a forbidden action is separately listed ([state_diff.py](src/hinglish_bench/scoring/state_diff.py#L172), [state_diff.py](src/hinglish_bench/scoring/state_diff.py#L194)). This lets a malformed task count as a success regardless of the assistant's answer or state changes.
-
-**Fix:** require at least one objective oracle: expected state, no-state-change, clarification, or reply criteria. Add a clear exception only for explicitly unscored/template records.
-
-### P2 — `--skip-existing` reuses results after run-affecting config changes
-
-The run fingerprint includes task, prompt, tools, seeds, temperature, model params, and package version ([fingerprint.py](src/hinglish_bench/harness/fingerprint.py#L108)), but not `max_steps`, timeout, retry policy, or other harness settings. `run_benchmark` passes only temperature and model params into the fingerprint ([runner.py](src/hinglish_bench/harness/runner.py#L185)) even though `max_steps` changes execution ([runner.py](src/hinglish_bench/harness/runner.py#L263)). With `--skip-existing`, a successful trajectory from one step limit can be reused under another and treated as current.
-
-**Fix:** fingerprint all outcome-affecting run settings and the harness/service implementation revision; persist that config in the trajectory and compare it when skipping.
-
-### P2 — Scoring can report false fingerprint warnings for custom model params
-
-Trajectories preserve the actual `model_params` ([trajectory.py](src/hinglish_bench/harness/trajectory.py#L53)), and run fingerprints use the configured values ([runner.py](src/hinglish_bench/harness/runner.py#L185)). Scoring instead reconstructs the fingerprint with a fresh default `BenchmarkConfig` ([state_diff.py](src/hinglish_bench/scoring/state_diff.py#L264), [state_diff.py](src/hinglish_bench/scoring/state_diff.py#L279)). Runs produced with `HINGLISH_BENCH_MODEL_EXTRA_PARAMS` can therefore get a “fingerprint differs” warning even when the task, seed, and recorded parameters are unchanged.
-
-**Fix:** use the trajectory's recorded model parameters when rebuilding its fingerprint, and include a run-config fingerprint so warnings compare like-for-like.
-
-### P2 — Distinct model IDs can map to the same output filename
-
-`_sanitize_model_id` replaces `/`, `:`, and spaces with non-injective strings ([runner.py](src/hinglish_bench/harness/runner.py#L48)). For example, `openai/foo/bar` and `openai/foo__bar` both become `openai__foo__bar`; running both into one directory overwrites the first model's trajectory and state file.
-
-**Fix:** use a reversible filename encoding or append a stable hash of the original model ID, and verify that existing files' embedded `model_id` matches before overwrite/skip.
-
-### P2 — Unknown seed names silently use a default seed
-
-`resolve_seed_path` tries the requested name and then falls back to `<service>_default.json` ([fingerprint.py](src/hinglish_bench/harness/fingerprint.py#L23)). A typo such as `upi_low_balanc` can therefore run against `upi_default` rather than fail, changing the task's starting balance and invalidating its expected state while appearing successful.
-
-**Fix:** only use the default for an explicit `default` alias; otherwise raise a seed-resolution error. Validate every task's service/seed references before running or replaying gold calls.
-
-### P2 — Valid but unsupported railway dates are returned as `InvalidDate`
-
-After parsing a valid date and finding a valid train/class, `_lookup_schedule` returns `InvalidDateError` when there is no schedule row for that date ([railway/tools.py](src/hinglish_bench/services/railway/tools.py#L369)). The date can be valid ISO while simply outside the seed's service range. This gives the model the wrong recovery hint, and the failure classifier treats `InvalidDate` as an invented argument ([state_diff.py](src/hinglish_bench/scoring/state_diff.py#L27)).
-
-**Fix:** use a distinct `ScheduleNotFound`/`NoServiceOnDate` result, or make the error message and classifier distinguish malformed dates from valid dates without service.
-
-### P2 — State dumps are not checked against trajectory metadata
-
-`StateDumpRecord` stores model, task, language, and run index ([trajectory.py](src/hinglish_bench/harness/trajectory.py#L58)), but scoring loads the adjacent state file and uses its `final_state` without comparing those identifiers to the trajectory record ([state_diff.py](src/hinglish_bench/scoring/state_diff.py#L267)). A stale or accidentally paired `.state.json` can silently score a different run's state.
-
-**Fix:** compare all four identifiers before scoring and reject mismatched pairs with a file-specific error.
-
-### P2 — UPI amount schemas do not enforce strict integer values
-
-`send_money` and `request_money` declare `amount: int` without strict validation ([upi/tools.py](src/hinglish_bench/services/upi/tools.py#L96), [upi/tools.py](src/hinglish_bench/services/upi/tools.py#L130)). Pydantic's permissive integer coercion can accept booleans/numeric strings as rupee amounts, despite the contract saying a positive integer rupee amount. In particular, `true` can become `1` and trigger a real mock transfer/request.
-
-**Fix:** use a strict positive integer type or an explicit validator that rejects booleans and non-integer JSON values before executing the action.
-
-## Review limitations
-
-- No tests or provider calls were run; findings are from source, docs, and dataset inspection.
-- The service APIs are deterministic mocks; this audit does not validate the realism of provider pricing or external model availability.
+### B-11. CLI `score` does not display `paused_seconds`
+- **Where:** `src/hinglish_bench/cli.py:140-160`
+- **Details:** `TrajectoryRecord` and `ScoredRun` now track `paused_seconds`, and `/api/export.csv` + the web Results table expose it, but `cli.py:score` still prints only `latency`, `model`, `retries`, `retry_wait`, and `pacing_wait`.

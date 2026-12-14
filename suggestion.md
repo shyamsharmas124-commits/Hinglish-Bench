@@ -1,84 +1,59 @@
-# Feature and Frontend Suggestions
+# Feature & Frontend / UI / UX Suggestions (`suggestion.md`)
 
-The repository currently ships a Python CLI and JSONL artifacts; it has no frontend. Suggestions below are ordered so an initial interface can improve task review and experiment visibility without hiding the benchmark's underlying files or scoring rules.
+Now that the core benchmark fixes and modular dashboard foundation (`dashboard_assets/`) are in place, here are high-value **new features** and **UI/UX polish** to take `hinglish-bench` to the next level.
 
-## Highest priority: local experiment dashboard
+---
 
-### 1. Run setup wizard
+## Part 1: New Benchmark & Harness Features
 
-Create a step-by-step form for:
+### 1. CLI Run Batching & Virtual Per-Model Views (`--tag` / `--batch-id`)
+- **Why:** Currently all CLI runs saved to `runs/` aggregate into a single `cli-root` bucket, mixing models and experiments together.
+- **Feature:** Let `hinglish-bench run` accept `--batch <name>` (or auto-group `cli-root` in the UI by `(model_id, date)` or `cli-root::<model>`), and optionally write a lightweight `<batch>.manifest.json` without breaking flat `runs/*.jsonl` CLI scoring.
 
-- Selecting a task dataset and seed directory.
-- Choosing provider, exact model ID, language, runs per task, and output folder.
-- Setting step limits, timeout, retry/rate settings, and budget cap.
-- Checking required API key presence without ever displaying key contents.
-- Showing task count, estimated request count, known pricing availability, and the limitations of any estimate before launch.
+### 2. Report Caching & Instant Dashboard Hydration
+- **Why:** Recomputing 10,000 bootstrap resamples on every `/api/report` and `/api/compare-matrix` call makes Overview and Matrix views slower as `runs/` grows.
+- **Feature:** Cache `BenchmarkReport` in memory + `runs/<run_id>/.report-cache.json` keyed by `(task_file_sha256, source_hash, trajectory mtimes)`, invalidating automatically whenever any file changes.
 
-Add a final review screen that displays the effective configuration as a downloadable manifest. This makes hidden environment-variable settings visible and repeatable.
+### 3. Automated Wheel / Asset Packaging & Frontend Smoke Verification
+- **Why:** Unbundled `dashboard_assets/` files must be guaranteed to ship inside `uv build` wheels and load cleanly with zero CSP or ES-module path errors.
+- **Feature:** Add a CI test verifying `dashboard_assets` inclusion + valid JS/HTML/CSS loading across all `/assets/*` routes.
 
-### 2. Live run monitor
+### 4. Interactive Cost & Token Efficiency Breakdown
+- **Why:** Models sometimes pass by burning 8–10 redundant read steps (`get_balance`, `search_trains` repeated) or high output tokens, while failing rate/latency budgets.
+- **Feature:** Add a **Token & Step Efficiency** section to `BenchmarkReport` and the dashboard (`median steps/task`, `avg tokens/pass`, `cost per 100 passing tasks`, and `Hinglish vs English token overhead ratio`).
 
-Show a task/run queue with `queued`, `running`, `passed`, `failed`, `errored`, `aborted`, and `skipped` states. For the active task, display model step, tool call/result, retry/backoff, pacing delay, elapsed time, and cumulative known/unknown cost. Add pause/cancel controls and a clear indication when the circuit breaker or budget limit stops the run.
+### 5. Automated Task Authoring Lints & Gold Replay Validation of `expect_reply_mentions`
+- **Feature:** Validate that `GoldToolCall.turn` never exceeds `1 + len(follow_up_turns)`, support optional `gold_final_reply` on tasks with `expect_reply_mentions` so `--replay-gold` tests reply heuristics too, and warn authors when `expected_date` is missing on a railway task.
 
-### 3. Results explorer
+### 6. Prompt / System-Instruction A/B Lab
+- **Feature:** Allow running a small task subset (`--task-ids hb-cond-001,hb-temp-001`) from both CLI and Dashboard Run Form (`selected_task_ids`) so prompt tweaks and temporal fixes can be tested in seconds before spending API budget on a full dataset.
 
-Provide a compact overview per model and language, then let reviewers drill into:
+---
 
-- Task-level outcomes and flipping tasks.
-- Failure causes with evidence and whether the label is heuristic.
-- Paired Hinglish/English outcomes and confidence intervals.
-- Category coverage and per-category sample sizes.
-- Missing or errored language twins.
+## Part 2: Frontend & UI / UX Improvements
 
-Keep the raw metric definitions one click away; do not present a single aggregate score without task count and paired coverage.
+### 1. Make Every Chart & Matrix Cell Interactive (Close Wiring Gaps)
+- **Clickable Live Matrix (`views/run.js`):** Turn `.matrix-cell` into real `<button>` elements wired to `openInspectorDrawer(...)` so you can inspect a finished task live while remaining tasks are still executing!
+- **Interactive McNemar Quadrants (`views/results.js`):** Make the 4 McNemar cards (`Both pass`, `English only`, `Hinglish only`, `Neither`) toggle `appState.mcnemarQuadrant` and filter the Per-Task Breakdown + Runs table immediately to those discordant tasks.
+- **Clickable Per-Task Rows:** Clicking any task row in `Per-task consistency & flips` should jump directly to that task's Hinglish/English trajectories in the Inspector Drawer!
 
-### 4. Trajectory inspector
+### 2. True Row-Level 3-Way State Diff (`views/inspect.js`)
+- Replace the 2-pane raw JSON `<pre>` blocks in `renderStateDiffPane` with a **unified 3-way table**:
+  - **Seed Baseline** (dimmed unchanged rows, collapsible)
+  - **New / Actual Rows** (green `.diff-added` highlight for valid additions)
+  - **Expected vs Actual Mismatches** (red `.diff-mismatch` cell-by-cell comparison showing `got X vs expected Y` inline!)
+- Reset `twinMode` gracefully if stepping (`j`/`k`) onto a trajectory with no paired twin, or show a helpful `"No English/Hinglish twin in this batch"` placeholder in the right twin pane.
 
-Display the original Hinglish and English prompts side by side, followed by the system prompt, model messages, tool calls, tool results, final state changes, and scoring reasons. Add filters for state-changing calls, errors, retries, and forbidden-action matches. Allow exporting a single trajectory plus its state dump as a bundle.
+### 3. Non-Blocking Overview & Live Cost/ETA Telemetry
+- **Async Overview Hydration:** Render Overview layout & recent runs instantly, then stream/fetch latest paired Hinglish vs English summary asynchronously with a subtle skeleton loader.
+- **Live ETA & Pacing Countdown (`views/run.js`):** Compute live ETA from `(total - completed) * moving_avg_seconds` and display active RPM pacing status (`Next request in 1.4s` / `Paused for 00:42`) cleanly without inflating model latency.
 
-## High priority: task authoring and review
+### 4. Guided Visual Task Builder (`views/tasks.js`)
+- **Structured `GoldToolCall` & `expect_reply_mentions` Builders:** Instead of raw JSON textareas, provide add/remove rows with tool dropdowns (`send_money`, `book_ticket`, etc.), turn selector (`Turn 1`, `Turn 2`), and keyword chip inputs.
+- **Inline Field Validation & Duplicate-ID Guard:** Highlight exact malformed JSON fields inline on change, and auto-increment draft IDs (`draft-001`, `draft-002`) when clicking `+ New task` so existing tasks are never accidentally overwritten.
+- **Split-View Diff Highlighting on Entity Parity:** Highlight mismatched numbers, dates, station codes, and VPAs right next to each utterance twin with 1-click **"Copy to twin"** helpers.
 
-### 5. Bilingual task editor
-
-Build a structured editor for task ID, category, difficulty, services, seed, both utterances, expected state, gold calls, forbidden actions, and reply expectations. Show paired language fields together and highlight likely mismatches in names, amounts, dates, train class, and conditions.
-
-### 6. Validation and gold replay panel
-
-Run schema checks, unique-ID checks, seed resolution, tool-argument validation, expected-state checks, and gold replay from the editor. Present errors inline with JSONL line/field references. Show a readable state diff rather than forcing authors to hand-edit nested JSON.
-
-### 7. Reviewer workflow
-
-Track draft, needs-review, approved, and rejected states. Require a distinct reviewer for release, capture review notes and timestamp, and compare the current version against the reviewed version. Keep templates clearly marked so placeholder examples cannot be mistaken for benchmark items.
-
-## Medium priority: experiment and dataset management
-
-### 8. Experiment manifest and comparison
-
-Save task/seed hashes, package and harness version, model identifier, effective config, environment-safe provider metadata, and run date in a manifest. Let users compare two manifests and highlight any changed variables before interpreting score differences.
-
-### 9. Dataset coverage view
-
-Visualize task counts across service, operation, difficulty, ambiguity, state-changing/read-only behavior, and language pair status. Warn when categories have too few tasks for a stable comparison or when annotations are incomplete.
-
-### 10. Import/export and sharing
-
-Support JSONL import/export, Markdown/JSON report downloads, and CSV summaries. Add a shareable redacted report mode that omits prompt content and sensitive path details while retaining hashes and aggregate metrics.
-
-## Later feature ideas
-
-- Add more deterministic service domains and composable cross-service tasks.
-- Add multi-turn conversations where clarification answers become part of the same trajectory.
-- Add task tags for safety, ambiguity, temporal reasoning, tool sequencing, and recovery after tool errors.
-- Add replay comparisons across prompt versions and harness versions.
-- Add provider catalog metadata, including tool-calling support and pricing source/date, with a way to override stale data.
-- Add an API boundary around the existing core so a web UI can start, observe, stop, score, and export runs without reimplementing benchmark logic.
-
-## UI/UX principles
-
-- Use a left navigation for **Runs**, **Tasks**, **Datasets**, and **Settings**.
-- Keep the main page focused on the selected workflow; avoid showing raw JSON until the user opens an advanced view.
-- Preserve exact source values next to friendly labels, especially model IDs, service IDs, paise, dates, and task IDs.
-- Provide keyboard navigation, visible focus states, screen-reader labels, and layouts that work on narrow screens.
-- Use text labels and icons together for status; never rely on color alone.
-- Make expensive or irreversible actions clear with a review step and a visible budget/status summary.
-- Give every metric a definition and sample size near the value.
+### 5. Keyboard-First Command Palette & Focus Polish
+- Add `Ctrl+K` / `/` quick-jump palette to switch between `Overview`, `Run`, `Results`, `Tasks`, or jump straight to a `task_id` (`hb-cond-001`) or `run_id` (`cli-root`).
+- Trap focus cleanly inside the Inspector Drawer when open, restore focus to the triggering **Inspect** button on `Esc`, and style `.status-pill.cancelling` distinctly (`amber` pulsing dot).
+- Add a clean **Dark / High-Contrast Theme Toggle** (`prefers-color-scheme` + manual switch) using CSS variables in `styles.css`.

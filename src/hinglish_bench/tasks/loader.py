@@ -6,6 +6,8 @@ import json
 import tempfile
 from pathlib import Path
 
+from pydantic import BaseModel
+
 from hinglish_bench.tasks.schema import Task
 
 
@@ -191,7 +193,8 @@ def _validate_gold_tool_args(task: Task, *, seeds_dir: Path) -> list[str]:
                         )
                     continue
                 try:
-                    schema.model_validate(call.args)
+                    if isinstance(schema, type) and issubclass(schema, BaseModel):
+                        schema.model_validate(call.args)
                 except Exception as exc:
                     errors.append(
                         f"gold_tool_calls[{index - 1}] '{call.tool}' arguments are invalid: {exc}"

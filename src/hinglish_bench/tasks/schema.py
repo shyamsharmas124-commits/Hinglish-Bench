@@ -57,6 +57,11 @@ class GoldToolCall(BaseModel):
 
     tool: ToolName
     args: dict[str, Any] = Field(default_factory=dict)
+    turn: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-based conversation turn for multi-turn gold replay.",
+    )
 
     @model_validator(mode="after")
     def validate_rupee_amount_args(self) -> GoldToolCall:
@@ -106,8 +111,8 @@ class Task(BaseModel):
         max_length=100,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
         description=(
-            "Unique filename-safe identifier using letters, numbers, dots, "
-            "underscores, and hyphens."
+            "Unique filename-safe identifier using letters, numbers, dots, underscores, "
+            "and hyphens."
         ),
     )
     category: str = Field(min_length=1)
@@ -236,20 +241,16 @@ class Task(BaseModel):
                 "allow_extra_rows contains unsupported table(s): "
                 + ", ".join(sorted(unknown_extra_tables))
             )
-        tables_with_assertions = any(
-            isinstance(service_state, dict)
-            and isinstance(service_state.get("tables"), dict)
-            and any(
-                bool(rows) or (table_name in MUTATING_TABLE_NAMES and isinstance(rows, list))
-                for table_name, rows in service_state["tables"].items()
-            )
+        has_state_oracle = any(
+            isinstance(service_state, dict) and bool(service_state)
             for service_state in self.expected_final_state.values()
         )
         has_oracle = (
-            tables_with_assertions
+            has_state_oracle
             or self.expect_no_state_change
             or self.expect_clarification
             or bool(self.expect_reply_mentions)
+            or bool(self.must_not_do)
         )
         if not has_oracle:
             raise ValueError(

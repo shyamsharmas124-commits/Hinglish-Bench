@@ -101,6 +101,47 @@ def serialize_tool_schemas(tools: Sequence[BaseTool]) -> list[dict[str, Any]]:
     return schemas
 
 
+_FINGERPRINT_OPERATIONAL_RUN_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "model_id",
+        "temperature",
+        "package_version",
+        "harness_source_sha256",
+        "max_retries",
+        "retry_base_wait_seconds",
+        "rate_limit_max_retries",
+        "rate_limit_base_wait_seconds",
+        "rate_limit_max_wait_seconds",
+        "max_requests_per_minute",
+        "request_timeout_seconds",
+        "circuit_breaker_threshold",
+        "budget_cap_usd",
+        "model_timeouts",
+        "model_extra_params",
+        "model_pricing_usd_per_1m",
+        "anthropic_base_url",
+        "openai_base_url",
+        "google_base_url",
+        "openrouter_base_url",
+        "nvidia_base_url",
+    }
+)
+
+
+def _normalize_run_config_for_fingerprint(run_config: dict[str, Any] | None) -> dict[str, Any]:
+    """Keep only semantic execution overrides in the fingerprint payload."""
+    if not run_config:
+        return {}
+    normalized: dict[str, Any] = {}
+    for key, value in run_config.items():
+        if key in _FINGERPRINT_OPERATIONAL_RUN_CONFIG_KEYS:
+            continue
+        if key == "max_steps" and value == 15:
+            continue
+        normalized[key] = value
+    return normalized
+
+
 def compute_run_fingerprint(
     task: Task,
     *,
@@ -132,7 +173,7 @@ def compute_run_fingerprint(
     payload = {
         "model_params": model_params or {},
         "package_version": package_version,
-        "run_config": run_config or {},
+        "run_config": _normalize_run_config_for_fingerprint(run_config),
         "seed_files": seed_contents,
         "source_hash": compute_source_hash(),
         "system_prompt_template": system_prompt_template,

@@ -1,133 +1,86 @@
-# Critical Review (crique)
+# Critical Review (`crique.md`)
 
-This is a product and engineering critique of the current repository, with a concrete improvement for each issue. The project has a useful core: deterministic mock services, explicit tool-call traces, paired language prompts, typed service errors, and an attempt at statistically careful reporting. The main weakness is that the benchmark is presented as more complete and more reproducible than the checked-out data and run metadata support.
+A critical architectural, statistical, UX, and engineering review of the current `hinglish-bench` codebase, paired with concrete solutions for every issue.
 
-## 1. Benchmark coverage and validity
+---
 
-### The pilot size and maturity are overstated
+## 1. CLI vs Web Dashboard UX & Telemetry Parity
 
-The README, task schema, and tool spec say “30-task pilot,” while the dataset has 11 records. Most of those 11 focus on UPI transfers or railway booking/date handling; there is little coverage of cancellation, waitlists, collection requests, transaction lookup, stateful multi-turn work, or read-only answers. The report can compute confidence intervals, but an 11-task convenience set cannot support strong general claims about Hinglish capability.
+### Critique 1A: CLI `run` lost live per-task console feedback
+Splitting `progress_callback` from `status_callback` fixed test isolation (`status_callback` now only gets notices/warnings), **but** `cli.py:run` was never updated to attach a `progress_callback`. Users running `uv run hinglish-bench run ... --runs 3` in a terminal see a silent prompt for minutes until completion.
 
-**Solution:** align the claim with the actual task count now, and treat 30 as a target. Add a coverage plan by service, operation, difficulty, ambiguity, and safety constraint. Report category counts and show missing categories before any model comparison.
+- **Solution:** Pass a lightweight CLI `progress_callback` in `cli.py:run` (`run_started` / `run_completed` / `budget_exceeded`) so interactive terminal users get clear `[i/N] task=... lang=... status=... latency=...` lines while `status_callback` remains strictly for warnings/circuit-breaker notices.
 
-### Annotation provenance is not ready for a benchmark release
+### Critique 1B: `cli-root` lumps all CLI runs together as one flat bucket
+Surfacing root `runs/*.jsonl` as `cli-root` makes CLI trajectories visible in the UI, which is a huge step forward. However, if a developer runs 3 different models into `runs/` over a week, `cli-root` bundles all of them into one un-splittable collection — `Compare` cannot compare two CLI models directly unless they were saved into separate `--output-dir` folders.
 
-The task guide says `reviewer_id` is a second reviewer, but 10 task records use `TBD` and the remaining task uses the same annotator and reviewer. A required string field only ensures a value exists; it does not prove the English/Hinglish pair or expected state was independently checked. Template records contain explicit placeholder text and should remain clearly separated from pilot data.
+- **Solution:** Group root `runs/*.jsonl` logically in `list_runs()` either by `model_id` (e.g., virtual views `cli-root::<sanitized_model_id>`) alongside `"cli-root (all)"`, or let `run_benchmark` write lightweight batch `.manifest.json` / `.meta` files per CLI invocation!
 
-**Solution:** require distinct annotator and reviewer identities for publishable tasks; add review status, review timestamp, and specific review checks for semantic parity, ambiguity, seed facts, and gold replay. Keep templates in a separate schema/status from released tasks.
+---
 
-### Language parity and naturalness need a review workflow
+## 2. Statistical & Reporting Pipeline
 
-The code validates that the two utterance strings are different and long enough, but not that they request the same action, constraints, politeness, dates, or level of ambiguity. A mismatch between twins invalidates the paired Hinglish-versus-English comparison.
+### Critique 2A: Overview triggers an uncached 10,000-resample bootstrap on every load
+`views/overview.js` awaits full `/api/report` (which calls `generate_report(..., bootstrap_resamples=10_000)`) just to show 3 headline numbers on the Overview page. As `runs/` grows across models and tasks, Overview navigation becomes sluggish.
 
-**Solution:** provide a side-by-side task editor with a parity checklist, linked amount/date/entity highlights, annotator notes, reviewer sign-off, and a replay result. Add human review for natural Roman Hinglish instead of treating string-level checks as evidence of quality.
+- **Solution:**
+  1. Add an in-memory / disk-cached report cache keyed by `(run_id, task_file_sha256, latest_traj_mtime)` inside `DashboardManager` so repeated Overview/Results/Matrix visits are instantaneous.
+  2. Render Overview shell + recent runs immediately and hydrate KPI cards asynchronously.
 
-## 2. Task and seed contracts
+### Critique 2B: `reviews.json` vs JSONL `reviewer_id` source-of-truth mismatch
+`report.py:612-641` checks `reviews.json` using a fragile relative-path heuristic (`data/authoring/authoring/reviews.json` bug on `imports/`) and ignores `task.reviewer_id` inside the `.jsonl` file itself. Meanwhile, `tasks.jsonl` committed in Git carries `reviewer_id` directly on each task row.
 
-### The schema is structurally permissive where benchmark integrity depends on strictness
+- **Solution:** Fix `reviews.json` path resolution relative to `data/authoring/reviews.json`, and treat `task.reviewer_id` (when valid, non-`TBD`, and `!= task.annotator_id`) as authoritative if no newer `reviews.json` rejection/staleness entry overrides it.
 
-IDs need only be non-empty; uniqueness, filename safety, seed existence, non-empty scoring oracles, allowed `allow_extra_rows` table names, and gold-call/service compatibility are not validated as a dataset-level contract. The result is that invalid benchmark files can pass ordinary validation and fail much later—or produce vacuous passes and overwritten artifacts.
+### Critique 2C: Multi-turn `follow_up_turns` remain untested in English & reply-mention checks
+`replay_gold_tasks` replays only `utterance_hinglish_roman` and never checks `expect_reply_mentions` or `utterance_english` turn parity.
 
-**Solution:** make `validate-tasks` perform a full preflight: unique safe IDs, resolvable service seeds, valid expected-state tables, at least one scoring assertion, gold arguments against each tool schema, tools mounted by the task, and successful replay where an oracle is provided. Emit all errors in one pass with JSONL line numbers.
+- **Solution:** Replay both `hinglish` and `english` utterance sequences during `--replay-gold` (or validate turn counts match `max(gc.turn)` <= `1 + len(follow_up_turns)`), and warn if `gold_tool_calls` references a turn index beyond `1 + len(follow_up_turns)`.
 
-### Seed fallback hides authoring mistakes
+---
 
-A missing named seed can silently become the service's default seed. This is convenient for fallback behavior but dangerous for task authoring: the wrong initial state can change success conditions without a clear failure.
+## 3. Backend Server & Lifecycle (`web.py`)
 
-**Solution:** make fallback explicit in the task data or CLI. Unknown seed IDs should fail preflight, and the validation output should print the exact seed file chosen for every task.
+### Critique 3A: Monolithic 1,750-line `web.py` mixes domain logic, HTTP routing, and SSE streaming
+`web.py` currently combines `DashboardManager` (run lifecycle, scoring, report building, authoring, triage, zip export) with `_DashboardHandler` HTTP/SSE boilerplate in a single 1,750-line file.
 
-### Expected states are hand-maintained and hard to review
+- **Solution:** Split `web.py` cleanly into:
+  - `dashboard/manager.py` (state, run worker, SSE condition/shutdown, authoring/triage persistence)
+  - `dashboard/reports.py` (scoring, comparison matrix, CSV/redacted exports)
+  - `dashboard/server.py` (`_DashboardHandler`, `create_dashboard_server`, `serve_dashboard`)
 
-Task data embeds long JSON state deltas and gold calls inline. This is compact for runtime but error-prone to author, especially with paise conversion, booking passenger IDs, travel dates, and exact row counts.
+### Critique 3B: SSE shutdown & connection cleanup
+Open `/api/run/stream` connections wait up to `15s` in `wait_for_snapshot_after` with no shutdown signal, delaying `Ctrl+C` or clean server teardown.
 
-**Solution:** add a task-authoring command that starts from a seed, runs a proposed gold sequence, shows the state diff, and can save a reviewed expected delta. Display rupees and paise together in the authoring UI while persisting integer paise.
+- **Solution:** Add `_shutting_down` flag + `manager.close()` notified via `_stream_cond.notify_all()` on shutdown, and terminate SSE cleanly when `server` closes.
 
-## 3. Harness and service design
+### Critique 3C: Cancel race at run completion
+If cancellation arrives right as the final trajectory finishes, `control.cancelled` flips `manifest["status"]` to `"cancelled"` even when 100% of planned trajectories completed (`web.py:424`).
 
-### Run identity is not complete
+- **Solution:** Only record `"cancelled"` when `len(all_paths) < expected_total` (or `any` trajectory has `error_type == "cancelled"`); otherwise mark `"completed"` with a `cancel_requested_after_completion: true` note.
 
-Current fingerprints omit outcome-affecting settings such as step limits and retry/timeout behavior. The model output path also derives from lossy string replacement. Together, these choices can reuse a stale run or overwrite another model's run while metadata makes the file look normal.
+---
 
-**Solution:** define a versioned `RunConfig` record containing provider/model ID, all request settings, effective temperature behavior, prompt version, tool schema, seed hashes, package/service version, and task hash. Derive both filenames and skip keys from a stable hash of that full identity.
+## 4. Frontend Engineering & UI/UX Gaps (`dashboard_assets/`)
 
-### Cost limits behave like late checks, not a reliable cap
+### Critique 4A: Raw JSON textareas in the Task Editor remain error-prone
+While `allow_extra_rows`, `expected_date`, and `reviewer_id` sync improved, `follow_up_turns`, `gold_tool_calls`, `expected_final_state`, `must_not_do`, and `expect_reply_mentions` are still raw JSON `<textarea>`s. A single trailing comma causes an opaque `JSON.parse` failure without highlighting which field broke.
 
-The harness knows the cost only after provider usage arrives. It checks the accumulated total before the next run, so a final over-budget task can complete without any warning. Unknown-price runs are useful to include but should not be mistaken for free.
+- **Solution:** Wrap JSON field parsing with per-field error highlighting (`field-error` border + exact field name), and add structured visual editors for `gold_tool_calls` (tool dropdown + arg editor + turn selector) and `expect_reply_mentions` (chip-group builder).
 
-**Solution:** label the current mechanism as a soft cap, show known and unknown costs separately, check after every completion, stop before the next task, and mark the run set as over budget. If provider pricing supports estimates, reserve a per-call estimate with a small safety margin.
+### Critique 4B: Inspector `3-Way State Snapshot` is still 2-column raw JSON
+`inspect.js` hides `Seed` whenever `Expected` is present and dumps full JSON arrays instead of computing row/cell diffs using the unused `.diff-added` / `.diff-mismatch` styles.
 
-### Service semantics are embedded in tool closures
+- **Solution:** Render a real 3-column or unified row-level diff (`Seed` baseline vs `Actual` vs `Expected`) that dims unchanged seed rows, highlights added rows in green (`.diff-added`), and marks mismatched fields inline in red (`.diff-mismatch`).
 
-The tool modules mix argument schemas, provider-facing descriptions, validation, SQL access, business rules, and result construction. IDs are generated by counting rows, and status fields are unrestricted strings in persisted models. This makes it harder to evolve seed formats, test boundaries, and keep service behavior consistent.
+### Critique 4C: Unwired interactive elements in `run.js` and `results.js`
+- Live Matrix cells (`data-matrix-file`) in `run.js` look clickable but have no event handler.
+- McNemar 2×2 cells in `results.js` and `appState.mcnemarQuadrant` in `state.js` are disconnected.
+- Switching `#run-picker` preserves stale `appState.selectedScoreDataset` from the prior run.
 
-**Solution:** split service operations into typed domain methods, define status enums and seed validators, centralize deterministic ID generation, and keep LangChain tool functions as thin adapters. Add concurrency-safe ID generation if runs ever share a service database.
+- **Solution:** Wire `[data-matrix-file]` buttons to `openInspectorDrawer`, make McNemar quadrant cards interactive filters over the per-task / per-run views, and reset `selectedScoreDataset` when switching runs.
 
-### Retry and pacing telemetry is incomplete
+### Critique 4D: No automated JS / browser smoke tests
+`tests/test_web_dashboard.py` tests Python HTTP/SSE/API behavior thoroughly, but the ES module frontend (`dashboard_assets/*.js`) has no syntax/DOM verification in CI.
 
-Retries and their backoff are recorded, but request-pacer sleeps are not included in `wait_seconds`; users see total latency but cannot tell how much came from pacing. Timeout and retry settings are also absent from the run artifact.
-
-**Solution:** record separate `retry_wait_seconds` and `pacing_wait_seconds`, plus per-attempt timestamps/status. Persist effective timeout, retry, and rate-limit settings with every trajectory.
-
-## 4. Scoring and statistical reporting
-
-### State and trajectory files are trusted as a pair without a consistency check
-
-The two files repeat run identifiers, but scoring ignores the identifiers in the state dump. A moved, copied, or stale state file can silently become the state oracle for another trajectory.
-
-**Solution:** make run artifacts a single record or verify the pair's model/task/language/run IDs and fingerprint before scoring. Prefer atomic writes for paired artifacts.
-
-### Failure-cause labels are heuristics but read like ground truth
-
-Some causes are inferred from error types, date arguments, text, and the first state difference. For example, a valid railway date without a schedule is returned as `InvalidDate`, and any wrong date call can take precedence even if the model later corrected it. These labels can help triage but should not be interpreted as definitive explanations.
-
-**Solution:** separate deterministic facts from heuristic attribution. Store the raw evidence, use distinct service errors, record whether a date was later corrected, and label report counts as inferred causes with a short methodology note.
-
-### Statistical output is stronger than the task set supports
-
-The report includes bootstrap intervals, pass^k, paired McNemar statistics, and category breakdowns. These calculations can be reproducible and still be misleading when categories have one or two tasks or annotations are not independent. The report currently emphasizes metrics more than task coverage and benchmark limitations.
-
-**Solution:** put task count, per-category sample sizes, paired coverage, missing twins, and annotation status beside each headline score. Suppress or label intervals for tiny strata, and include a clear interpretation note that intervals quantify task sampling uncertainty under this set, not population-wide model performance.
-
-### Reproducibility metadata is incomplete
-
-The report records task hash, git commit, SciPy version, run dates, and model parameters, but the trajectory does not preserve all effective harness configuration or resolved provider model revision. The report also omits NumPy version, which participates in bootstrap computation.
-
-**Solution:** persist a versioned experiment manifest and hash it into every trajectory. Include NumPy/SciPy versions, task and seed hashes, exact provider/model identifier, effective request settings, and a warning when any metadata is unavailable.
-
-## 5. CLI and product experience
-
-### Long runs are quiet
-
-The run command does not emit a normal per-task start/completion update; its callback is mainly used for skip and circuit-breaker messages. With many tasks or provider delays, the user cannot tell whether the process is progressing, waiting, or stuck.
-
-**Solution:** show a live task/run counter, model-call step count, retries, current task ID, elapsed time, and known spend. Keep logs structured so a future web UI can consume them.
-
-### The command surface is not discoverable from the README
-
-The README shows the main flow, but leaves advanced settings, provider routing, output naming, retry behavior, seed rules, and failure-cause interpretation scattered across code and test files. Configuration exists in environment variables that `.env.example` does not enumerate.
-
-**Solution:** add a configuration reference with safe defaults, examples for each provider route, run/score/report examples, exit-code behavior, and artifact schemas. Add `config show` and `doctor` commands that show effective settings without exposing API keys.
-
-### There is no frontend yet
-
-The product is a Python CLI; users must know JSONL, environment variables, model IDs, and filesystem outputs to author tasks or inspect a run. That is appropriate for early development but a barrier to reviewers and benchmark collaborators.
-
-**Solution:** build a local-first web app around the existing CLI/core library. Keep the first frontend focused on task validation, live run progress, and result/trajectory inspection; retain file-based import/export so experiments remain auditable.
-
-## 6. Repository organization and delivery
-
-### Core modules have accumulated several responsibilities
-
-The CLI, runner, and state-diff/scoring modules contain substantial presentation, orchestration, persistence, and attribution logic in single files ([cli.py](src/hinglish_bench/cli.py), [runner.py](src/hinglish_bench/harness/runner.py), [state_diff.py](src/hinglish_bench/scoring/state_diff.py)). This raises the cost of reviewing changes to scoring or execution behavior.
-
-**Solution:** split CLI output from orchestration; separate state comparison, trajectory ingestion, failure attribution, and aggregate metrics; define stable public interfaces between those layers.
-
-### Release claims and the shipped data are not kept in sync
-
-The 30-task text appears in multiple files, so one correction can leave stale claims in other docs. The count should come from the dataset or package metadata, not repeated prose.
-
-**Solution:** make the CLI/report print the actual task count and refer to the pilot by a release/version label. Add a documentation consistency check once task counts are generated from metadata.
-
-## Bottom line for review
-
-The deterministic service layer and trace format are a sound base for an auditable benchmark. Before using scores for model comparisons, the highest-value fixes are: establish a fully reviewed task set, enforce task/seed/oracle integrity, make run identity reproducible, and surface the actual limits of the current 11-task sample.
+- **Solution:** Add a lightweight check in `pytest` (or optional Node/Playwright smoke check) verifying all ES module imports in `dashboard_assets/` resolve cleanly, CSP headers allow every asset, and `uv build --wheel` bundles `dashboard_assets/` properly.
